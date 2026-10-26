@@ -43,6 +43,13 @@ type agentLedger struct {
 var failureSignal = regexp.MustCompile(`(?im)(exit\s*(code|status)?\s*[:=]?\s*[1-9]\d*|^\s*(error|failed|failure)(?:\s|:|$)|\bexplicit\s+error\b|exception|traceback|timed?\s*out|permission denied|not found|refused)`)
 var unsupportedSuccess = regexp.MustCompile(`(?i)\b(installed|created|written|executed|ran|started|deployed|deleted|verified|completed|succeeded|successful(?:ly)?)\b`)
 
+// toolResultPromptLimit caps one tool result when it is flattened into the
+// upstream prompt. The old 4000-byte cap silently cut the middle out of any
+// real command output (free -h, df, ps, kubectl …), and the model then
+// reported "the output was truncated" — which looks like a provider fault but
+// is this constant. Raise it with M365_TOOL_RESULT_LIMIT.
+var toolResultPromptLimit = envInt("M365_TOOL_RESULT_LIMIT", 40000)
+
 func compactToolResult(s string, limit int) string {
 	s = strings.TrimSpace(s)
 	if limit < 200 {
