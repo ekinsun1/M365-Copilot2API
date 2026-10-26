@@ -153,11 +153,25 @@ func (l agentLedger) RouterContext() string {
 		RepeatedCall bool           `json:"repeated_call"`
 	}
 	b, _ := json.Marshal(compact{l.Completed, l.Pending, l.RepeatedCall})
-	hint := "Use only this compact evidence. A completed call is final evidence; do not issue the same name and arguments again."
+	hint := "A completed call is already answered: reuse its result instead of calling it again with the same arguments, unless the user asks for fresh or different data. A new user message that needs a fresh lookup always warrants a new call."
 	if l.RepeatedFailure {
 		hint += " The same call failed repeatedly; change strategy instead of retrying unchanged."
 	}
 	return hint + "\nEVIDENCE_LEDGER: " + string(b)
+}
+
+// EvidenceContext renders the ledger for the answer prompt. It must carry no
+// routing imperative: the answer turn is a user-facing reply, and an
+// instruction such as "do not issue the same name and arguments again" makes
+// the model tell the user it is not allowed to search, even when the user
+// explicitly asked for a fresh lookup. Facts only.
+func (l agentLedger) EvidenceContext() string {
+	type compact struct {
+		Completed []toolEvidence `json:"completed"`
+		Pending   []toolEvidence `json:"pending"`
+	}
+	b, _ := json.Marshal(compact{l.Completed, l.Pending})
+	return "Tool results returned earlier in this conversation (reference only; they do not forbid further calls):\nEVIDENCE_LEDGER: " + string(b)
 }
 func canonicalToolArguments(s string) string {
 	s = strings.TrimSpace(s)
