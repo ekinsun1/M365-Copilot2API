@@ -423,7 +423,10 @@ func sanitizePublicAssistantTextWithStateForModel(text string, identityWritten *
 	if text == "" {
 		return ""
 	}
-	text = stripReplacementChars(text)
+	// Every streaming delta ends up here, so the markup scrub has to live at
+	// this convergence point as well: the same text also arrives through
+	// sanitizePublicAssistantTextForModel, but not on the delta path.
+	text = stripGatewayPromptLeaks(stripUpstreamMarkup(stripEntityTags(stripReplacementChars(text))))
 	text = publicInternalCitationPattern.ReplaceAllString(text, "")
 	var out strings.Builder
 	written := identityWritten != nil && *identityWritten
