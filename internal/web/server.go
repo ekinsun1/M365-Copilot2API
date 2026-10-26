@@ -2578,7 +2578,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			chunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": nil}}}
 			return sw.data(mustJSON(chunk))
 		}
-		res, err := s.chatWithAccountEvents(ctx, acc.ID, account, answerReq, func(ev chathub.StreamEvent) error {
+		onEvent := func(ev chathub.StreamEvent) error {
 			if ev.Kind == "reasoning" {
 				return emitReasoning(reasoningFilter.Push(ev.Text))
 			}
@@ -2608,7 +2608,8 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			pending.Reset()
 			pending.WriteString(held)
 			return nil
-		})
+		}
+		res, err := s.chatWithAccountEvents(ctx, acc.ID, account, answerReq, onEvent)
 		if err != nil && text.Len() == 0 && len(streamedTools) == 0 && !convReused && body.AccountID == "" && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && isThrottledForFailover(err) {
 			tried := map[string]bool{acc.ID: true}
 			attempted := []string{acc.ID}
@@ -2772,6 +2773,31 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 					}
 					err = err2
 				}
+			}
+		}
+		// All in-turn failover is done and the turn still has nothing on the
+		// wire. A WS_READ_TIMEOUT burst lasts seconds upstream, so one short
+		// pause plus a single retry turns most of those 502s into answers.
+		if err != nil && text.Len() == 0 && len(streamedTools) == 0 && isThrottledForFailover(err) {
+			select {
+			case <-time.After(3 * time.Second):
+			case <-r.Context().Done():
+			}
+			retryReq := answerReq
+			if body.ConversationID == resolvedConversationID {
+				retryReq.ConversationID = ""
+				retryReq.SessionID = ""
+			}
+			log.Printf("[req-trace] id=%s stage=answer_retry_after_transport err=%v", requestID, err)
+			ctx3, cancel3 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
+			res3, err3 := s.chatWithAccountEvents(ctx3, acc.ID, account, retryReq, onEvent)
+			cancel3()
+			if err3 == nil {
+				s.accountPool.MarkSuccess(acc.ID)
+				res = res3
+				err = nil
+			} else {
+				err = err3
 			}
 		}
 		if err != nil {

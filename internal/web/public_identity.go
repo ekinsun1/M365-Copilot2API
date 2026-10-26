@@ -390,6 +390,9 @@ func stripUpstreamMarkup(text string) string {
 		return text
 	}
 	if strings.ContainsRune(text, 0xE200) || strings.ContainsRune(text, 0xE201) {
+		if m := upstreamCitationPattern.FindString(text); m != "" {
+			log.Printf("[markup] stripped wrapped citation span len=%d sample=%q", len(m), clipForLog(m, 120))
+		}
 		text = upstreamCitationPattern.ReplaceAllString(text, "")
 	}
 	if strings.Contains(strings.ToLower(text), "cite") && citationMarkerLoosePattern.MatchString(text) {

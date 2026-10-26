@@ -262,28 +262,21 @@ func activeMessages(messages []oaiMsg) []oaiMsg {
 }
 func completionEvidenceAllows(answer string, l agentLedger) bool {
 	if len(l.Pending) > 0 {
+		// A call is still outstanding: the answer cannot be treated as final.
 		return false
 	}
-	if len(l.Completed) == 0 && len(l.Pending) == 0 {
+	if len(l.Completed) == 0 {
+		// No tool evidence at all: only a bare success claim is unacceptable.
 		return !unsupportedSuccess.MatchString(answer)
 	}
-	low := strings.ToLower(answer)
-	failureKeywords := []string{"cannot confirm", "not confirmed", "unable to confirm", "no tool result", "no matching tool results were returned", "no external action has been verified"}
-	hasFailure := false
-	for _, h := range failureKeywords {
-		if strings.Contains(low, h) {
-			hasFailure = true
-			break
-		}
-	}
-	if len(l.Completed) > 0 {
-		return !hasFailure
-	}
-	if unsupportedSuccess.MatchString(answer) {
-		return false
-	}
+	// Completed evidence exists. This used to reject any answer containing a
+	// disclaimer phrase ("cannot confirm", "unable to confirm", …), which
+	// replaced honest answers with an English canned sentence — the exact
+	// opposite of the intent. Uncertainty about part of a task is legitimate
+	// output once real tool results back the rest.
 	return true
 }
+
 func completedCallIDs(l agentLedger) []string {
 	o := make([]string, 0, len(l.Completed))
 	for _, e := range l.Completed {
