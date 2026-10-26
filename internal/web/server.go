@@ -2115,9 +2115,11 @@ func normalizeLegacyTools(body *oaiReq) {
 }
 
 func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedger, planningMode string, mcpServerURL string, cfg runtimeSettings, flags chathub.FeatureFlags, locale chathubLocale, disableMemory bool) chathub.Request {
-	if len(ledger.Completed) > 0 || len(ledger.Pending) > 0 {
-		answerPrompt += "\n" + ledger.EvidenceContext()
-	}
+	// The answer prompt already carries every tool result as a
+	// "[tool result id=…]" block (flattenPromptMessages), so repeating the
+	// evidence ledger here is redundant — and worse, the model sometimes
+	// quotes that machine-readable block straight into the visible reply.
+	// Keep the ledger for routing/guards only.
 	if len(ledger.Completed) > 0 {
 		answerPrompt += "\nFINAL ANSWER RULE: report only facts backed by tool results you actually received, or by your own knowledge clearly labelled as such. If the user asked for fresh data and no fresh result exists, say so in one line instead of claiming a search is impossible."
 	}

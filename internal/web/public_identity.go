@@ -213,7 +213,7 @@ func sanitizePublicAssistantText(text string) string {
 }
 
 func sanitizePublicAssistantTextForModel(text, model string) string {
-	text = stripEntityTags(stripReplacementChars(text))
+	text = stripGatewayPromptLeaks(stripEntityTags(stripReplacementChars(text)))
 	if !publicIdentityPolicyEnabled() {
 		return text
 	}
@@ -222,7 +222,7 @@ func sanitizePublicAssistantTextForModel(text, model string) string {
 }
 
 func sanitizePublicInternalText(text string) string {
-	text = stripReplacementChars(text)
+	text = stripGatewayPromptLeaks(stripReplacementChars(text))
 	if !publicIdentityPolicyEnabled() {
 		return text
 	}
@@ -336,6 +336,26 @@ func stripEntityTags(text string) string {
 		return text
 	}
 	return publicEntityTagPattern.ReplaceAllString(text, "")
+}
+
+// gatewayPromptLeakPattern matches the machine-readable blocks the gateway
+// injects into the upstream prompt. A model that quotes them back is showing
+// the user bracketed markers and raw JSON, which reads as garbled output and
+// is never legitimate answer content.
+var gatewayPromptLeakPattern = regexp.MustCompile(`(?m)^[ \t]*(?:\[gateway evidence[^\]]*\]|EVIDENCE_LEDGER:.*|FINAL ANSWER RULE:.*|\[(?:system|developer|user|assistant)\]|\[(?:tool result id=[^\]]*|(?:user|assistant|system) tool_calls)\])[ \t]*$`)
+
+func stripGatewayPromptLeaks(text string) string {
+	if text == "" {
+		return text
+	}
+	if !strings.Contains(text, "EVIDENCE_LEDGER") &&
+		!strings.Contains(text, "[gateway evidence") &&
+		!strings.Contains(text, "FINAL ANSWER RULE") &&
+		!strings.Contains(text, "[tool result") &&
+		!strings.Contains(text, "[system]") {
+		return text
+	}
+	return gatewayPromptLeakPattern.ReplaceAllString(text, "")
 }
 
 func sanitizePublicReasoningText(text string) string {
