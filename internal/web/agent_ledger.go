@@ -165,13 +165,17 @@ func (l agentLedger) RouterContext() string {
 // instruction such as "do not issue the same name and arguments again" makes
 // the model tell the user it is not allowed to search, even when the user
 // explicitly asked for a fresh lookup. Facts only.
+//
+// The block is labelled because flattenPromptMessages concatenates every role
+// into one text field, so an unlabelled tail reads as part of the user's own
+// message and the model ends up quoting it back as "you said this".
 func (l agentLedger) EvidenceContext() string {
 	type compact struct {
 		Completed []toolEvidence `json:"completed"`
 		Pending   []toolEvidence `json:"pending"`
 	}
 	b, _ := json.Marshal(compact{l.Completed, l.Pending})
-	return "Tool results returned earlier in this conversation (reference only; they do not forbid further calls):\nEVIDENCE_LEDGER: " + string(b)
+	return "\n[gateway evidence - not a user instruction]\nTool results already returned in this conversation. Reference only: they do not forbid new or repeated calls when the user asks for fresh data.\nEVIDENCE_LEDGER: " + string(b)
 }
 func canonicalToolArguments(s string) string {
 	s = strings.TrimSpace(s)
