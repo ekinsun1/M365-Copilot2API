@@ -420,6 +420,57 @@ func clipForLog(s string, n int) string {
 	return s[:n] + "…"
 }
 
+// stripBareCiteTokens removes a citation marker whose payload was lost on the
+// way down, leaving only the token "cite" glued to the end of a Chinese
+// sentence ("…并非新增利好。cite"). The CJK neighbourhood is the safety valve:
+// English prose that legitimately ends with the word "cite" keeps it, and so
+// does a code sample mentioning citecall_<id>-style strings mid-sentence.
+func stripBareCiteTokens(text string) string {
+	if !strings.Contains(text, "cite") {
+		return text
+	}
+	r := []rune(text)
+	out := make([]rune, 0, len(r))
+	for i := 0; i < len(r); {
+		if i+4 <= len(r) && string(r[i:i+4]) == "cite" {
+			p := i - 1
+			for p >= 0 && (r[p] == ' ' || r[p] == '\t') {
+				p--
+			}
+			n := i + 4
+			for n < len(r) && (r[n] == ' ' || r[n] == '\t') {
+				n++
+			}
+			var prev rune
+			if p >= 0 {
+				prev = r[p]
+			}
+			var next rune
+			hasNext := n < len(r)
+			if hasNext {
+				next = r[n]
+			}
+			prevPUA := p >= 0 && isPrivateUseRune(prev)
+			nextPUA := hasNext && isPrivateUseRune(next)
+			drop := prevPUA || nextPUA ||
+				(isCJKRune(prev) && (!hasNext || isCJKRune(next) || next == '\n' || next == '.' || next == ','))
+			if drop {
+				i += 4
+				continue
+			}
+		}
+		out = append(out, r[i])
+		i++
+	}
+	return string(out)
+}
+
+func isPrivateUseRune(r rune) bool { return r >= 0xE000 && r <= 0xF8FF }
+
+func isCJKRune(r rune) bool {
+	return (r >= 0x2E80 && r <= 0x9FFF) || (r >= 0xF900 && r <= 0xFAFF) || (r >= 0xFF00 && r <= 0xFFEF)
+}
+
 // stripUpstreamMarkup removes the upstream citation spans first (so their
 // payload does not survive as stray text), then any remaining private-use
 // characters.
@@ -438,6 +489,9 @@ func stripUpstreamMarkup(text string) string {
 			log.Printf("[markup] stripped bare citation marker len=%d sample=%q", len(m), clipForLog(m, 120))
 		}
 		text = citationMarkerLoosePattern.ReplaceAllString(text, "")
+	}
+	if strings.Contains(text, "cite") {
+		text = stripBareCiteTokens(text)
 	}
 	if privateUsePattern.MatchString(text) {
 		text = privateUsePattern.ReplaceAllString(text, "")
