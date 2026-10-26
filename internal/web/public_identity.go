@@ -213,7 +213,7 @@ func sanitizePublicAssistantText(text string) string {
 }
 
 func sanitizePublicAssistantTextForModel(text, model string) string {
-	text = stripGatewayPromptLeaks(stripEntityTags(stripReplacementChars(text)))
+	text = stripGatewayPromptLeaks(stripUpstreamMarkup(stripEntityTags(stripReplacementChars(text))))
 	if !publicIdentityPolicyEnabled() {
 		return text
 	}
@@ -222,7 +222,7 @@ func sanitizePublicAssistantTextForModel(text, model string) string {
 }
 
 func sanitizePublicInternalText(text string) string {
-	text = stripGatewayPromptLeaks(stripReplacementChars(text))
+	text = stripGatewayPromptLeaks(stripUpstreamMarkup(stripReplacementChars(text)))
 	if !publicIdentityPolicyEnabled() {
 		return text
 	}
@@ -327,7 +327,7 @@ func stripCitationMarkersStream(pending string) (string, string) {
 // emits in answer text, for example <Organization>NodeLoc</Organization>. The
 // client should read the entity name, not the markup, so a complete tag is
 // removed and its text content is kept.
-var publicEntityTagPattern = regexp.MustCompile(`</?(?:Organization|Product|Person|Event|Location|DateTime|Quantity|URL|Reference|Topic|Skill|File|Image|Video|Audio|Code|Table|Math|Citation|Source|Query|Intent|Domain|Brand|Technology|Company|Team|Project|Tool|Model|Service|API|Dataset|Repository|Term|Definition|Entity|Concept)\b[^>]*>`)
+var publicEntityTagPattern = regexp.MustCompile(`</?(?:Organization|Product|Person|Event|Location|DateTime|Quantity|URL|Reference|Topic|Skill|File|Image|Video|Audio|Code|Table|Math|Citation|Source|Query|Intent|Domain|Brand|Technology|Company|Team|Project|Tool|Model|Service|API|Dataset|Repository|Term|Definition|Entity|Concept|External|Internal|CitationSource|WebPage|Document|NewsArticle)\b[^>]*>`)
 
 // stripEntityTags removes upstream entity markup while preserving the text it
 // wraps, so "<Organization>NodeLoc</Organization>" becomes "NodeLoc".
@@ -356,6 +356,33 @@ func stripGatewayPromptLeaks(text string) string {
 		return text
 	}
 	return gatewayPromptLeakPattern.ReplaceAllString(text, "")
+}
+
+// upstreamCitationPattern matches the private citation control markup the
+// upstream model emits inside answer text: U+E200 "cite" U+E202 <ref> U+E201.
+// The reference is a gateway tool-call id, so leaving it in shows the user a
+// "citecall_<uuid>" blob that reads as mojibake.
+var upstreamCitationPattern = regexp.MustCompile(`\x{E200}cite\x{E202}[^\x{E201}]*\x{E201}`)
+
+// privateUsePattern matches leftover Unicode private-use characters. They carry
+// no meaning outside the upstream control protocol and only ever show up as
+// empty boxes or question marks in a client.
+var privateUsePattern = regexp.MustCompile(`[\x{E000}-\x{F8FF}]`)
+
+// stripUpstreamMarkup removes the upstream citation spans first (so their
+// payload does not survive as stray text), then any remaining private-use
+// characters.
+func stripUpstreamMarkup(text string) string {
+	if text == "" {
+		return text
+	}
+	if strings.ContainsRune(text, 0xE200) || strings.ContainsRune(text, 0xE201) {
+		text = upstreamCitationPattern.ReplaceAllString(text, "")
+	}
+	if privateUsePattern.MatchString(text) {
+		text = privateUsePattern.ReplaceAllString(text, "")
+	}
+	return text
 }
 
 func sanitizePublicReasoningText(text string) string {
