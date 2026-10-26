@@ -332,11 +332,49 @@ var publicEntityTagPattern = regexp.MustCompile(`</?(?:Organization|Product|Pers
 
 // stripEntityTags removes upstream entity markup while preserving the text it
 // wraps, so "<Organization>NodeLoc</Organization>" becomes "NodeLoc".
+// anyEntityTagPattern matches any PascalCase markup tag the upstream model may
+// emit: <Place>, <Organization>, <External class="x">, </Whatever>.
+var anyEntityTagPattern = regexp.MustCompile(`</?([A-Z][A-Za-z0-9]{1,24})\b[^>]*>`)
+
+// stripPairedEntityTags removes entity markup whose name is not in the
+// whitelist, but only when the matching closing tag exists in the same text.
+// The pairing requirement is what keeps programming syntax intact: a language
+// generic such as List<String> has no closing tag and survives, while
+// <Place>新华路小学</Place> loses both tags and keeps the name.
+func stripPairedEntityTags(text string) string {
+	if text == "" || strings.IndexByte(text, '<') < 0 {
+		return text
+	}
+	for pass := 0; pass < 4; pass++ {
+		changed := false
+		seen := make(map[string]bool, 8)
+		for _, m := range anyEntityTagPattern.FindAllStringSubmatch(text, -1) {
+			name := m[1]
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			if !strings.Contains(text, "</"+name+">") {
+				continue
+			}
+			pattern := regexp.MustCompile(`</?` + regexp.QuoteMeta(name) + `\b[^>]*>`)
+			if next := pattern.ReplaceAllString(text, ""); next != text {
+				text = next
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	return text
+}
+
 func stripEntityTags(text string) string {
 	if text == "" || strings.IndexByte(text, '<') < 0 {
 		return text
 	}
-	return publicEntityTagPattern.ReplaceAllString(text, "")
+	return stripPairedEntityTags(publicEntityTagPattern.ReplaceAllString(text, ""))
 }
 
 // gatewayPromptLeakPattern matches the machine-readable blocks the gateway
