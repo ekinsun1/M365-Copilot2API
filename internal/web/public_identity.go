@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"log"
 	"os"
 	"regexp"
 	"strings"
@@ -369,6 +370,18 @@ var upstreamCitationPattern = regexp.MustCompile(`\x{E200}cite\x{E202}[^\x{E201}
 // empty boxes or question marks in a client.
 var privateUsePattern = regexp.MustCompile(`[\x{E000}-\x{F8FF}]`)
 
+// citationMarkerLoosePattern matches the same citation marker when the
+// private-use wrappers are absent — some paths re-encode the text and drop
+// them, leaving a bare "citecall_<uuid>" that a wrapper-anchored regex misses.
+var citationMarkerLoosePattern = regexp.MustCompile(`(?i)\bcite(?:[\x{E200}-\x{E202}])?(?:[\s\x{E202}]*call_[0-9a-fA-F-]{8,})+(?:[\x{E200}-\x{E202}])?`)
+
+func clipForLog(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}
+
 // stripUpstreamMarkup removes the upstream citation spans first (so their
 // payload does not survive as stray text), then any remaining private-use
 // characters.
@@ -378,6 +391,12 @@ func stripUpstreamMarkup(text string) string {
 	}
 	if strings.ContainsRune(text, 0xE200) || strings.ContainsRune(text, 0xE201) {
 		text = upstreamCitationPattern.ReplaceAllString(text, "")
+	}
+	if strings.Contains(strings.ToLower(text), "cite") && citationMarkerLoosePattern.MatchString(text) {
+		if m := citationMarkerLoosePattern.FindString(text); m != "" {
+			log.Printf("[markup] stripped bare citation marker len=%d sample=%q", len(m), clipForLog(m, 120))
+		}
+		text = citationMarkerLoosePattern.ReplaceAllString(text, "")
 	}
 	if privateUsePattern.MatchString(text) {
 		text = privateUsePattern.ReplaceAllString(text, "")
