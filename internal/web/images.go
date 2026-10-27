@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -33,6 +34,10 @@ type generatedImage struct {
 	ContentType string
 	ExpiresAt   time.Time
 }
+
+// errImageNoResource marks an upstream turn that produced no image; the
+// account is retried on another tenant.
+var errImageNoResource = errors.New("upstream returned no image resource")
 
 type imageGenerationRequest struct {
 	Prompt         string               `json:"prompt"`
@@ -121,22 +126,67 @@ func (s *Server) imageGenerations(w http.ResponseWriter, r *http.Request) {
 		endpoint = "/v1/images/edits"
 		prompt = fmt.Sprintf("Edit the first attached image. Size: %s. Model: %s. Instructions: %s. Preserve everything not requested to change.", size, model, b.Prompt)
 	}
-	res, err := s.chatWithAccount(ctx, acc.ID, chathub.Account{AccessToken: acc.AccessToken, OID: acc.OID, TID: acc.TID}, chathub.Request{Text: prompt, Tone: "magic", Attachments: b.Attachments, LicenseType: s.settings.get().LicenseType, Scenario: s.settings.get().Scenario, FeatureFlags: s.featureFlags()})
-	if err != nil {
-		writeUpstreamError(w, err)
-		return
+	genReq := chathub.Request{Text: prompt, Tone: "magic", Attachments: b.Attachments, LicenseType: s.settings.get().LicenseType, Scenario: s.settings.get().Scenario, FeatureFlags: s.featureFlags()}
+	// Flux entitlement is per tenant account: some accounts answer the graphic-art
+	// flow with an empty completion ("the requested model may be unavailable for
+	// this tenant") while every other account renders normally. Without failover
+	// one bad account makes image generation look broken account-pool-wide.
+	var res chathub.Result
+	triedAccounts := map[string]bool{acc.ID: true}
+	acceptImages := func(r chathub.Result) chathub.Result {
+		if len(r.Images) == 0 {
+			if urls := extractImageURLs(r.RawResult); len(urls) > 0 {
+				r.Images = urls
+			}
+		}
+		if len(r.Images) == 0 {
+			if urls := extractImageURLs(r.Text); len(urls) > 0 {
+				r.Images = urls
+			}
+		}
+		return r
+	}
+	var genErr error
+	// Cover the whole pool: entitlement is per tenant and the healthy-looking
+	// accounts that lack the graphic-art tone fail fast, so a 3-account cap
+	// gives up before reaching one that works.
+	for attempt := 0; attempt < 8; attempt++ {
+		res, genErr = s.chatWithAccount(ctx, acc.ID, chathub.Account{AccessToken: acc.AccessToken, OID: acc.OID, TID: acc.TID}, genReq)
+		if genErr == nil {
+			res = acceptImages(res)
+			if len(res.Images) > 0 {
+				break
+			}
+			// A quota refusal is final for this account and already carries its
+			// own 429 downstream; do not burn other accounts on it.
+			if isImageQuotaRefusal(strings.Join([]string{res.Text, res.RawResult}, "\n")) {
+				break
+			}
+			genErr = errImageNoResource
+		}
+		next, ok := s.nextHealthyExcluding(triedAccounts)
+		if !ok {
+			break
+		}
+		triedAccounts[next.ID] = true
+		log.Printf("[image-gen] failover attempt=%d account=%s err=%v", attempt+1, next.ID, genErr)
+		if s.accountPool != nil {
+			s.accountPool.MarkFailure(acc.ID, genErr, s.getRateLimitCooldown())
+		}
+		acc = next
+		if acc.OID == "" || acc.TID == "" {
+			acc.OID, acc.TID = extractOIDTID(acc.AccessToken)
+		}
+	}
+	if genErr != nil && len(res.Images) == 0 {
+		if errors.Is(genErr, errImageNoResource) {
+			// Fall through to the detailed 502 below so the debug payload is kept.
+		} else {
+			writeUpstreamError(w, genErr)
+			return
+		}
 	}
 	log.Printf("[image-gen] conversation=%s images=%d text_len=%d events=%d raw_len=%d", res.ConversationID, len(res.Images), len(res.Text), len(res.Events), len(res.RawResult))
-	if len(res.Images) == 0 {
-		if urls := extractImageURLs(res.RawResult); len(urls) > 0 {
-			res.Images = urls
-		}
-	}
-	if len(res.Images) == 0 {
-		if urls := extractImageURLs(res.Text); len(urls) > 0 {
-			res.Images = urls
-		}
-	}
 	if len(res.Images) == 0 {
 		refusalText := strings.Join([]string{res.Text, res.RawResult}, "\n")
 		if isImageQuotaRefusal(refusalText) {

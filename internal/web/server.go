@@ -559,6 +559,8 @@ func (s *Server) Routes() http.Handler {
 	m.HandleFunc("/v1/messages", s.anthropicMessages)
 	m.HandleFunc("/v1/images/generations", s.imageGenerations)
 	m.HandleFunc("/v1/images/edits", s.imageEdits)
+	m.HandleFunc("/v1/images/tasks", s.createImageTask)
+	m.HandleFunc("/v1/images/tasks/", s.getImageTask)
 	m.HandleFunc("/v1/images/files/", s.generatedImageFile)
 	m.HandleFunc("/v1/memory/flags", s.handleMemoryFlags)
 	m.HandleFunc("/v1/memory/instructions", s.handleMemoryInstructions)
