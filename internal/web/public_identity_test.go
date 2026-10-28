@@ -48,9 +48,14 @@ func TestPublicIdentityPolicyCanBeDisabledForRawUpstreamResponses(t *testing.T) 
 	if got := sanitizePublicReasoningText("You are Microsoft Copilot."); got != "You are Microsoft Copilot." {
 		t.Fatalf("reasoning text was sanitized while disabled: %q", got)
 	}
-	fragment := "<cite>turn4search6</cite>"
+	fragment := "答案是 42，引用 turn4search6。"
 	if got := (&publicIdentityStreamFilter{}).Push(fragment); got != fragment {
 		t.Fatalf("stream fragment was changed while disabled: %q", got)
+	}
+	// Entity markup is control markup, not answer text, so it is scrubbed on both
+	// paths; only the identity rewrite is opt-in.
+	if got := (&publicIdentityStreamFilter{}).Push("<影剧>《夺金战》</影剧>"); got != "《夺金战》" {
+		t.Fatalf("localised tag survived the disabled path: %q", got)
 	}
 }
 
@@ -528,5 +533,51 @@ func TestIdentityStreamFilterStripsCitationMarkers(t *testing.T) {
 	}
 	if out.String() != "答案结论" {
 		t.Fatalf("unexpected stripped text: %q", out.String())
+	}
+}
+
+func TestStripEntityTagsRemovesLocalisedLabels(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{"paired drama", "<影剧>《夺金战》</影剧>早在2018年8月13日已播出", "《夺金战》早在2018年8月13日已播出"},
+		{"paired org", "已于<机构>北京影视频道</机构>播出", "已于北京影视频道播出"},
+		{"nested", "<机构><影剧>嵌套内容</影剧></机构>保留", "嵌套内容保留"},
+		{"unpaired label", "裸标签<影剧>出现", "裸标签出现"},
+		{"repeated", "<机构>爱奇艺</机构>与<机构>腾讯</机构>", "爱奇艺与腾讯"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := stripEntityTags(tc.in); got != tc.want {
+				t.Fatalf("stripEntityTags(%q)=%q want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStripEntityTagsKeepsCodeAndProse(t *testing.T) {
+	keep := []string{
+		"List<String> 是泛型写法",
+		"参考 <https://example.com/a> 这个链接",
+		"vector<int> 与 map<string, int>",
+		"a < b 且 c > d 的大小关系",
+		"换行用 <br> 即可",
+	}
+	for _, in := range keep {
+		if got := stripEntityTags(in); got != in {
+			t.Fatalf("stripEntityTags(%q)=%q, legit text was rewritten", in, got)
+		}
+	}
+}
+
+func TestPublicIdentityStreamFilterStripsSplitLocalisedTag(t *testing.T) {
+	t.Setenv("M365_PUBLIC_IDENTITY_POLICY", "true")
+	filter := newPublicIdentityStreamFilter()
+	var got strings.Builder
+	for _, chunk := range []string{"<影", "剧>《夺", "金战》</影", "剧>早已播出。"} {
+		got.WriteString(filter.Push(chunk))
+	}
+	got.WriteString(filter.Flush())
+	want := "《夺金战》早已播出。"
+	if got.String() != want {
+		t.Fatalf("split localised tag leaked:\nwant: %q\n got: %q", want, got.String())
 	}
 }

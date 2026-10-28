@@ -281,6 +281,38 @@ func utf8SafeCut(s string) int {
 	return n
 }
 
+// safeTagBoundary trims end back to the start of a markup tag that the cut
+// would otherwise split, so "<影剧" and "剧>" reach the cleaner as one tag
+// instead of leaking as literal text. Returns end unchanged when the cut is
+// not inside a tag.
+func safeTagBoundary(value string, end int) int {
+	if end <= 0 || end > len(value) {
+		return end
+	}
+	head := value[:end]
+	open := strings.LastIndexByte(head, '<')
+	if open < 0 || open < strings.LastIndexByte(head, '>') {
+		return end
+	}
+	return open
+}
+
+// holdPartialTag splits an already-cleaned stream chunk at a trailing
+// unterminated tag and returns the part safe to emit plus the fragment to carry
+// into the next chunk. A '<' with no '>' is never emitted on its own, because
+// the tag name that follows it is what decides whether the pair must go.
+func holdPartialTag(cleaned string) (string, string) {
+	open := strings.LastIndexByte(cleaned, '<')
+	if open < 0 || open < strings.LastIndexByte(cleaned, '>') {
+		return cleaned, ""
+	}
+	tail := cleaned[open:]
+	if len(tail) > 96 || strings.ContainsRune(tail, '\n') {
+		return cleaned, ""
+	}
+	return cleaned[:open], tail
+}
+
 var (
 	citationOpen  = string(rune(0xE200)) + "cite" + string(rune(0xE202))
 	citationClose = string(rune(0xE201))
@@ -370,11 +402,74 @@ func stripPairedEntityTags(text string) string {
 	return text
 }
 
+// anyMarkupTagPattern matches any markup tag whose name is a short run of
+// letters or digits, ASCII or not: <Place>, <影剧>, </机构>, <External class="x">.
+// The name may not contain whitespace, quotes, slashes or angle brackets, which
+// is what keeps prose such as "a < b > c" and code like "a <b,c>" out of the
+// match. The upstream entity layer localises tag names, so an English-only
+// whitelist always trails the model by one release.
+var anyMarkupTagPattern = regexp.MustCompile(`</?([\p{L}\p{N}][\p{L}\p{N}_.\-]{0,23})[^<>]*>`)
+
+// isASCIIMarkupName reports whether a tag name is pure ASCII. ASCII names are
+// only stripped when a matching closing tag (or a self-closing form) exists,
+// because "List<String>", "<https://example.com>" and C++ "vector<int>" are
+// legitimate answer text. A non-ASCII name such as <影剧> is never programming
+// syntax, so it is stripped even when unpaired.
+func isASCIIMarkupName(name string) bool {
+	for _, r := range name {
+		if r > 0x7F {
+			return false
+		}
+	}
+	return true
+}
+
+// stripAnyMarkupTags removes entity markup in any language while keeping the
+// text it wraps: "<影剧>《夺金战》</影剧>" becomes "《夺金战》". Paired tags are
+// stripped for every name; unpaired tags only when the name is non-ASCII. The
+// pass loop handles nesting such as "<机构><影剧>x</影剧></机构>".
+func stripAnyMarkupTags(text string) string {
+	if text == "" || strings.IndexByte(text, '<') < 0 {
+		return text
+	}
+	for pass := 0; pass < 6; pass++ {
+		changed := false
+		seen := make(map[string]bool, 8)
+		names := make([]string, 0, 8)
+		for _, m := range anyMarkupTagPattern.FindAllStringSubmatch(text, -1) {
+			name := m[1]
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			names = append(names, name)
+		}
+		for _, name := range names {
+			quoted := regexp.QuoteMeta(name)
+			paired := regexp.MustCompile(`</` + quoted + `\s*>`).MatchString(text)
+			selfClosing := strings.Contains(text, "<"+name+"/>")
+			if !paired && !selfClosing && isASCIIMarkupName(name) {
+				continue
+			}
+			pattern := regexp.MustCompile(`</?` + quoted + `[^<>]*>`)
+			if next := pattern.ReplaceAllString(text, ""); next != text {
+				text = next
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	return text
+}
+
 func stripEntityTags(text string) string {
 	if text == "" || strings.IndexByte(text, '<') < 0 {
 		return text
 	}
-	return stripPairedEntityTags(publicEntityTagPattern.ReplaceAllString(text, ""))
+	text = publicInternalCitationPattern.ReplaceAllString(text, "")
+	return stripAnyMarkupTags(stripPairedEntityTags(publicEntityTagPattern.ReplaceAllString(text, "")))
 }
 
 // gatewayPromptLeakPattern matches the machine-readable blocks the gateway
@@ -690,7 +785,11 @@ func (f *publicIdentityStreamFilter) Push(fragment string) string {
 		f.citePending += stripReplacementChars(out)
 		cleaned, rest := stripCitationMarkersStream(f.citePending)
 		f.citePending = rest
-		return cleaned
+		clean, carry := holdPartialTag(cleaned)
+		if carry != "" {
+			f.pending = carry + f.pending
+		}
+		return clean
 	}
 	f.pending += fragment
 	return f.consume(false)
@@ -724,16 +823,21 @@ func (f *publicIdentityStreamFilter) consume(final bool) string {
 		return out
 	}
 	if end := lastPublicIdentityBoundary(f.pending); end > 0 {
-		out := sanitizePublicAssistantTextWithStateForModel(f.pending[:end], &f.identityWritten, f.model)
-		f.pending = f.pending[end:]
-		return out
+		if end = safeTagBoundary(f.pending, end); end > 0 {
+			out := sanitizePublicAssistantTextWithStateForModel(f.pending[:end], &f.identityWritten, f.model)
+			f.pending = f.pending[end:]
+			return out
+		}
 	}
 	if len(f.pending) <= publicIdentityNeutralBufferLimit || publicSelfIdentityPattern.MatchString(f.pending) {
 		return ""
 	}
-	cut := len(f.pending) - publicIdentityNeutralTailBytes
+	cut := safeTagBoundary(f.pending, len(f.pending)-publicIdentityNeutralTailBytes)
 	for cut > 0 && !utf8.RuneStart(f.pending[cut]) {
 		cut--
+	}
+	if cut <= 0 {
+		return ""
 	}
 	out := f.pending[:cut]
 	f.pending = f.pending[cut:]
@@ -761,7 +865,11 @@ func (f *publicReasoningStreamFilter) Push(fragment string) string {
 		f.citePending += stripReplacementChars(out)
 		cleaned, rest := stripCitationMarkersStream(f.citePending)
 		f.citePending = rest
-		return cleaned
+		clean, carry := holdPartialTag(cleaned)
+		if carry != "" {
+			f.pending = carry + f.pending
+		}
+		return clean
 	}
 	f.pending += fragment
 	return f.consume(false)
@@ -788,14 +896,19 @@ func (f *publicReasoningStreamFilter) consume(final bool) string {
 		return f.Flush()
 	}
 	if end := lastPublicIdentityBoundary(f.pending); end > 0 {
-		chunk := f.pending[:end]
-		f.pending = f.pending[end:]
-		return sanitizePublicReasoningText(chunk)
+		if end = safeTagBoundary(f.pending, end); end > 0 {
+			chunk := f.pending[:end]
+			f.pending = f.pending[end:]
+			return sanitizePublicReasoningText(chunk)
+		}
 	}
 	if len(f.pending) > 4096 {
-		cut := len(f.pending) - 256
+		cut := safeTagBoundary(f.pending, len(f.pending)-256)
 		for cut > 0 && !utf8.RuneStart(f.pending[cut]) {
 			cut--
+		}
+		if cut <= 0 {
+			return ""
 		}
 		chunk := f.pending[:cut]
 		f.pending = f.pending[cut:]
