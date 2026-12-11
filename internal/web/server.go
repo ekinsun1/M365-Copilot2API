@@ -19,6 +19,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -42,6 +43,13 @@ func (s *Server) getRateLimitCooldown() time.Duration {
 		secs = 30
 	}
 	return time.Duration(secs) * time.Second
+}
+
+func (s *Server) getDailyLimitCooldown() time.Duration {
+	if s == nil || s.settings == nil {
+		return 12 * time.Hour
+	}
+	return dailyLimitCooldownFromSettings(s.settings.get())
 }
 
 func (s *Server) featureFlags() chathub.FeatureFlags {
@@ -233,9 +241,13 @@ func New() (*Server, error) {
 			sessionTTL = d
 		}
 	}
+	settingsStore := openSettingsStore()
+	cooldownPath := filepath.Join(filepath.Dir(settingsStore.path), "account-cooldowns.json")
 	return &Server{
-		tokens:             store,
-		accountPool:        newAccountHealth(),
+		tokens: store,
+		accountPool: newAccountHealthWithConfig(cooldownPath, func() time.Duration {
+			return dailyLimitCooldownFromSettings(settingsStore.get())
+		}),
 		accountConcurrency: newAccountConcurrency(),
 		pkce:               map[string]pendingPKCE{},
 		chat: func() *chathub.Client {
@@ -254,7 +266,7 @@ func New() (*Server, error) {
 		loginAttempts:        map[string]loginAttempt{},
 		apiKeys:              openAPIKeys(),
 		debug:                openDebugStore(),
-		settings:             openSettingsStore(),
+		settings:             settingsStore,
 		responseMessages:     map[string]map[string]*RespNode{},
 		usage:                openUsageLog(),
 		generatedImages:      map[string]generatedImage{},
@@ -856,6 +868,7 @@ func (s *Server) accounts(w http.ResponseWriter, r *http.Request) {
 		SystemPrompt     string     `json:"systemPrompt,omitempty"`
 		CallCount        uint64     `json:"callCount"`
 		RateLimited      bool       `json:"rateLimited"`
+		DailyLimited     bool       `json:"dailyLimited"`
 		ImageLimited     bool       `json:"imageLimited"`
 		AuthFailed       bool       `json:"authFailed"`
 		AuthFailReason   string     `json:"authFailReason,omitempty"`
@@ -874,6 +887,7 @@ func (s *Server) accounts(w http.ResponseWriter, r *http.Request) {
 		var cooldownUntil *time.Time
 		var callCount uint64
 		var rateLimited bool
+		var dailyLimited bool
 		var throttling any
 		var authFailReason string
 		var imageLimited bool
@@ -884,6 +898,7 @@ func (s *Server) accounts(w http.ResponseWriter, r *http.Request) {
 			}
 			callCount = s.accountPool.CallCount(a.ID)
 			rateLimited = s.accountPool.RateLimited(a.ID)
+			dailyLimited = s.accountPool.DailyLimited(a.ID)
 			throttling = s.accountPool.GetThrottling(a.ID)
 			authFailReason = s.accountPool.AuthFailReason(a.ID)
 			imageLimited = s.accountPool.ImageLimited(a.ID)
@@ -892,7 +907,7 @@ func (s *Server) accounts(w http.ResponseWriter, r *http.Request) {
 		out = append(out, view{
 			ID: a.ID, Email: a.Email, DisplayName: a.DisplayName,
 			Status: status, ScheduleEnabled: !a.ScheduleDisabled, WebSearchEnabled: !a.WebSearchDisabled, SystemPrompt: a.SystemPrompt,
-			CallCount: callCount, RateLimited: rateLimited,
+			CallCount: callCount, RateLimited: rateLimited, DailyLimited: dailyLimited,
 			ImageLimited:   imageLimited,
 			AuthFailed:     s.accountPool != nil && !s.accountPool.Available(a.ID) && authFailReason != "",
 			AuthFailReason: authFailReason,
@@ -1015,6 +1030,17 @@ func (s *Server) tokenHealth(w http.ResponseWriter, r *http.Request) {
 func (s *Server) clearCooldown(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
+		return
+	}
+	var body struct {
+		ID string `json:"id"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body)
+	}
+	if id := strings.TrimSpace(body.ID); id != "" {
+		s.accountPool.ClearCooldown(id)
+		jsonOut(w, map[string]any{"status": "ok", "id": id})
 		return
 	}
 	s.accountPool.ClearAllCooldowns()
@@ -1523,7 +1549,7 @@ func (s *Server) writeFailoverExhausted(w http.ResponseWriter, attempted []strin
 	w.Header().Set("X-M365-Retry-After", fmt.Sprint(retry))
 	w.WriteHeader(http.StatusTooManyRequests)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"error":              map[string]any{"message": "所有账号均触发限流，请稍后重试", "type": "rate_limit_error", "code": "rate_limit_exhausted"},
+		"error":              map[string]any{"message": "所有可用账号均已触发限流或当日聊天上限，已进入冷却，请稍后重试", "type": "rate_limit_error", "code": "rate_limit_exhausted"},
 		"total_accounts":     total,
 		"throttled_accounts": throttled,
 		"healthy_accounts":   healthy,
@@ -1673,7 +1699,7 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 		acc, err = s.resolveAccountCtx(r.Context(), "")
 	}
 	if err != nil {
-		if isThrottledForFailover(err) {
+		if !errors.Is(err, chathub.ErrDailyChatLimit) && isThrottledForFailover(err) {
 			s.writeFailoverExhausted(w, nil)
 			return
 		}
@@ -1713,7 +1739,7 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		originalErr := err
-		if body.AccountID == "" && body.ConversationID == "" && isThrottledForFailover(err) {
+		if !explicitAccount && body.ConversationID == "" && isThrottledForFailover(err) {
 			tried := map[string]bool{acc.ID: true}
 			attempted := []string{acc.ID}
 			s.accountPool.MarkFailure(acc.ID, originalErr, s.getRateLimitCooldown())
@@ -1731,8 +1757,6 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 				res2, err2 := s.chatWithAccount(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, chathub.Request{
 					Text:                  text,
 					Tone:                  body.Tone,
-					ConversationID:        body.ConversationID,
-					SessionID:             body.SessionID,
 					Attachments:           body.Attachments,
 					LicenseType:           chatSettings.LicenseType,
 					Scenario:              chatSettings.Scenario,
@@ -1770,7 +1794,7 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 				s.writeFailoverExhausted(w, attempted)
 				return
 			} else if err != nil {
-				if isThrottledForFailover(err) {
+				if !errors.Is(err, chathub.ErrDailyChatLimit) && isThrottledForFailover(err) {
 					s.writeFailoverExhausted(w, attempted)
 					return
 				}
@@ -1829,7 +1853,7 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(err, chathub.ErrImageLimit) && s.accountPool != nil {
 				s.accountPool.MarkImageLimited(acc.ID)
 			}
-			if isThrottledForFailover(err) {
+			if !errors.Is(err, chathub.ErrDailyChatLimit) && isThrottledForFailover(err) {
 				s.writeFailoverExhausted(w, []string{acc.ID})
 				return
 			}
@@ -1944,19 +1968,50 @@ func (s *Server) adminModelTest(w http.ResponseWriter, r *http.Request) {
 		prompt = `Say "OK" in one word.`
 	}
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
-	defer cancel()
 	testCfg := s.settings.get()
-	res, err := s.chatWithAccount(ctx, acc.ID, chathub.Account{AccessToken: acc.AccessToken, OID: acc.OID, TID: acc.TID}, chathub.Request{
+	testReq := chathub.Request{
 		Text:         prompt,
 		Tone:         tone,
 		LicenseType:  testCfg.LicenseType,
 		Scenario:     testCfg.Scenario,
 		FeatureFlags: s.featureFlags(),
-	})
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(testCfg.ChatTimeoutSeconds)*time.Second)
+	res, err := s.chatWithAccount(ctx, acc.ID, chathub.Account{AccessToken: acc.AccessToken, OID: acc.OID, TID: acc.TID}, testReq)
+	cancel()
+	if err != nil && s.accountPool != nil {
+		s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
+		if isThrottledForFailover(err) {
+			tried := map[string]bool{acc.ID: true}
+			for {
+				next, ok := s.nextHealthyExcluding(tried)
+				if !ok {
+					break
+				}
+				tried[next.ID] = true
+				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(testCfg.ChatTimeoutSeconds)*time.Second)
+				res2, err2 := s.chatWithAccount(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, testReq)
+				cancel2()
+				if err2 == nil {
+					s.accountPool.MarkSuccess(next.ID)
+					acc = next
+					res = res2
+					err = nil
+					break
+				}
+				s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
+				err = err2
+				if !isThrottledForFailover(err2) {
+					break
+				}
+			}
+		}
+	} else if err == nil && s.accountPool != nil {
+		s.accountPool.MarkSuccess(acc.ID)
+	}
 	ms := time.Since(start).Milliseconds()
 	if err != nil {
-		writeOpenAIError(w, http.StatusBadGateway, "m365_error", upstreamError(err))
+		writeOpenAIError(w, upstreamStatus(err), "m365_error", upstreamError(err))
 		return
 	}
 	// The probe has no conversation binding, so M365 created a throwaway
@@ -2187,7 +2242,7 @@ func (s *Server) runRouterWithFailover(ctx context.Context, r *http.Request, acc
 		}
 	}
 
-	if isThrottledForFailover(err) {
+	if !errors.Is(err, chathub.ErrDailyChatLimit) && isThrottledForFailover(err) {
 		select {
 		case <-time.After(2 * time.Second):
 		case <-r.Context().Done():
@@ -2297,6 +2352,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	// resolver, context affinity) fills body.AccountID, so a later routing
 	// failure can tell an explicit client choice from an automatic binding.
 	explicitAccount := strings.TrimSpace(body.AccountID) != ""
+	explicitConversation := strings.TrimSpace(body.ConversationID) != "" || strings.TrimSpace(body.ConversationIDC) != ""
 	responseFormat := body.ResponseFormat
 	effort := body.ReasoningEffort
 	if body.Reasoning != nil && strings.TrimSpace(body.Reasoning.Effort) != "" {
@@ -2471,7 +2527,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		log.Printf("[account-route] resolve failed requested=%q err=%v", accountID, err)
-		if isThrottledForFailover(err) {
+		if !errors.Is(err, chathub.ErrDailyChatLimit) && isThrottledForFailover(err) {
 			s.writeFailoverExhausted(w, nil)
 			return
 		}
@@ -2559,6 +2615,21 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	account := chathub.Account{AccessToken: acc.AccessToken, OID: acc.OID, TID: acc.TID}
 	localeInfo := parseLocaleFromHeaders(r)
+	makeFailoverAnswerReq := func(target auth.AccountToken) chathub.Request {
+		reqBody := body
+		reqBody.ConversationID = ""
+		reqBody.SessionID = ""
+		reqBody.Attachments = fullAttachments
+		reqPrompt := prompt
+		if sp := strings.TrimSpace(target.SystemPrompt); sp != "" {
+			reqPrompt = "[Account instructions]\n" + sp + "\n\n" + reqPrompt
+		}
+		cfg := s.settings.get()
+		req := buildAnswerRequest(reqPrompt, tone, reqBody, ledger, planningMode, mcpServerURL, cfg, s.featureFlags(), localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
+		req.DisableWebSearch = target.WebSearchDisabled && !body.ForceWebSearch
+		req.FirstTokenTimeout = time.Duration(cfg.FirstTokenTimeoutSeconds) * time.Second
+		return req
+	}
 	allowRouterFailover := !explicitAccount
 	syncRouterAccount := func(prevID string) {
 		account = chathub.Account{AccessToken: acc.AccessToken, OID: acc.OID, TID: acc.TID}
@@ -2755,12 +2826,12 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			return nil
 		}
 		res, err := s.chatWithAccountEvents(ctx, acc.ID, account, answerReq, onEvent)
-		if err != nil && text.Len() == 0 && len(streamedTools) == 0 && !convReused && body.AccountID == "" && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && isThrottledForFailover(err) {
+		if err != nil && text.Len() == 0 && len(streamedTools) == 0 && !explicitAccount && !explicitConversation && isThrottledForFailover(err) {
 			tried := map[string]bool{acc.ID: true}
 			attempted := []string{acc.ID}
 			s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
-			origErr := err
-			_ = origErr
+			s.invalidateConvCache(acc.ID, convCacheModel)
+			s.contextAffinity.ForgetAccount(acc.ID)
 			succeeded := false
 			for {
 				next, ok := s.nextHealthyExcluding(tried)
@@ -2770,11 +2841,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				}
 				tried[next.ID] = true
 				attempted = append(attempted, next.ID)
-				failoverReq := answerReq
-				if body.ConversationID == resolvedConversationID {
-					failoverReq.ConversationID = ""
-					failoverReq.SessionID = ""
-				}
+				failoverReq := makeFailoverAnswerReq(next)
 				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 				res2, err2 := s.chatWithAccountEvents(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq, onEvent)
 				cancel2()
@@ -2782,12 +2849,19 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					s.accountPool.MarkSuccess(next.ID)
 					res = res2
 					acc = next
+					account = chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}
+					answerReq = failoverReq
+					convReused = false
+					body.ConversationID = ""
+					body.SessionID = ""
 					err = nil
 					succeeded = true
 					break
 				}
 				if isThrottledForFailover(err2) {
 					s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
+					s.invalidateConvCache(next.ID, convCacheModel)
+					s.contextAffinity.ForgetAccount(next.ID)
 					err = err2
 					continue
 				}
@@ -2797,13 +2871,17 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				}
 				err = err2
 				acc = next
+				account = chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}
 				break
 			}
-			if !succeeded && isThrottledForFailover(err) && len(attempted) > 1 {
-				// check if no healthy left
+			if !succeeded && isThrottledForFailover(err) {
 				if _, ok := s.nextHealthyExcluding(tried); !ok {
 					s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
-					_ = sseRaw(r.Context(), w, flusher, "data: "+mustJSON(map[string]any{"error": map[string]any{"message": "所有账号均触发限流，请稍后重试", "type": "rate_limit_error", "code": "rate_limit_exhausted"}, "total_accounts": len(s.tokens.List()), "throttled_accounts": func() int { _, t, _, _ := s.failoverStats(attempted); return t }(), "healthy_accounts": func() int { _, _, h, _ := s.failoverStats(attempted); return h }(), "attempted_accounts": len(attempted), "failover_status": "exhausted"})+"\n\n")
+					if !sw.isCommitted() {
+						s.writeFailoverExhausted(w, attempted)
+						return
+					}
+					_ = sseRaw(r.Context(), w, flusher, "data: "+mustJSON(map[string]any{"error": map[string]any{"message": "所有可用账号均已触发限流或当日聊天上限，已进入冷却，请稍后重试", "type": "rate_limit_error", "code": "rate_limit_exhausted"}, "total_accounts": len(s.tokens.List()), "throttled_accounts": func() int { _, t, _, _ := s.failoverStats(attempted); return t }(), "healthy_accounts": func() int { _, _, h, _ := s.failoverStats(attempted); return h }(), "attempted_accounts": len(attempted), "failover_status": "exhausted"})+"\n\n")
 					_ = sseRaw(r.Context(), w, flusher, "data: [DONE]\n\n")
 					return
 				}
@@ -2845,7 +2923,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		// All in-turn failover is done and the turn still has nothing on the
 		// wire. A WS_READ_TIMEOUT burst lasts seconds upstream, so one short
 		// pause plus a single retry turns most of those 502s into answers.
-		if err != nil && text.Len() == 0 && len(streamedTools) == 0 && isThrottledForFailover(err) {
+		if err != nil && text.Len() == 0 && len(streamedTools) == 0 && !errors.Is(err, chathub.ErrDailyChatLimit) && isThrottledForFailover(err) {
 			select {
 			case <-time.After(3 * time.Second):
 			case <-r.Context().Done():
@@ -3226,10 +3304,12 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				err = nil
 			}
 		}
-		if err != nil && !convReused && body.AccountID == "" && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && isThrottledForFailover(err) {
+		if err != nil && !explicitAccount && !explicitConversation && isThrottledForFailover(err) {
 			tried := map[string]bool{acc.ID: true}
 			attempted := []string{acc.ID}
 			s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
+			s.invalidateConvCache(acc.ID, convCacheModel)
+			s.contextAffinity.ForgetAccount(acc.ID)
 			for {
 				next, ok := s.nextHealthyExcluding(tried)
 				if !ok {
@@ -3238,11 +3318,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				}
 				tried[next.ID] = true
 				attempted = append(attempted, next.ID)
-				failoverReq := answerReq
-				if body.ConversationID == resolvedConversationID {
-					failoverReq.ConversationID = ""
-					failoverReq.SessionID = ""
-				}
+				failoverReq := makeFailoverAnswerReq(next)
 				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 				res2, err2 := s.chatWithAccount(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq)
 				cancel2()
@@ -3250,11 +3326,18 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					s.accountPool.MarkSuccess(next.ID)
 					res = res2
 					acc = next
+					account = chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}
+					answerReq = failoverReq
+					convReused = false
+					body.ConversationID = ""
+					body.SessionID = ""
 					err = nil
 					break
 				}
 				if isThrottledForFailover(err2) {
 					s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
+					s.invalidateConvCache(next.ID, convCacheModel)
+					s.contextAffinity.ForgetAccount(next.ID)
 					err = err2
 					acc = next
 					continue
@@ -3265,6 +3348,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				}
 				err = err2
 				acc = next
+				account = chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}
 				break
 			}
 			if err != nil && isThrottledForFailover(err) {
@@ -3317,7 +3401,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			s.invalidateConvCache(acc.ID, convCacheModel)
 			log.Printf("[conv-cache] invalidated account=%s model=%s after error: %v", acc.ID, convCacheModel, err)
 		}
-		if isThrottledForFailover(err) {
+		if !errors.Is(err, chathub.ErrDailyChatLimit) && isThrottledForFailover(err) {
 			s.writeFailoverExhausted(w, []string{acc.ID})
 			return
 		}

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"m365-copilot2api/internal/outbound"
 )
@@ -64,6 +65,7 @@ type runtimeSettings struct {
 	ToolPlanningMode                  string         `json:"toolPlanningMode"`
 	RateLimitCooldownSeconds          int            `json:"rateLimitCooldownSeconds"`
 	TransientThrottledCooldownSeconds int            `json:"transientThrottledCooldownSeconds"`
+	DailyLimitCooldownHours           int            `json:"dailyLimitCooldownHours"`
 	Scenario                          string         `json:"scenario"`
 	MaxConversationMessages           int            `json:"maxConversationMessages"`
 	LicenseType                       string         `json:"licenseType"`
@@ -105,6 +107,7 @@ func defaultRuntimeSettings() runtimeSettings {
 		ToolPlanningMode:                  toolPlanningMode(os.Getenv("M365_TOOL_PLANNING_MODE")),
 		RateLimitCooldownSeconds:          envInt("M365_RATE_LIMIT_COOLDOWN_SECONDS", 30),
 		TransientThrottledCooldownSeconds: envInt("M365_TRANSIENT_THROTTLED_COOLDOWN_SECONDS", 15),
+		DailyLimitCooldownHours:           envInt("M365_DAILY_LIMIT_COOLDOWN_HOURS", 12),
 		Scenario:                          firstNonEmptySetting(os.Getenv("M365_SCENARIO"), "OfficeWebIncludedCopilot"),
 		MaxConversationMessages:           envInt("M365_MAX_CONVERSATION_MESSAGES", 600),
 		LicenseType:                       firstNonEmptySetting(os.Getenv("M365_LICENSE_TYPE"), "Starter"),
@@ -210,6 +213,9 @@ func validateSettings(v runtimeSettings) error {
 	}
 	if v.TransientThrottledCooldownSeconds < 5 || v.TransientThrottledCooldownSeconds > 600 {
 		return fmt.Errorf("瞬时限流冷却时间必须为 5-600 秒")
+	}
+	if v.DailyLimitCooldownHours < 1 || v.DailyLimitCooldownHours > 48 {
+		return fmt.Errorf("每日聊天限额冷却时间必须为 1-48 小时")
 	}
 	if v.MaxConversationMessages < 1 || v.MaxConversationMessages > 10000 {
 		return fmt.Errorf("对话消息上限必须为 1-10000")
@@ -356,6 +362,14 @@ func limitToolCalls(c []detectedToolCall, n int) []detectedToolCall {
 }
 
 func currentSettings() runtimeSettings { return openSettingsStore().get() }
+
+func dailyLimitCooldownFromSettings(cfg runtimeSettings) time.Duration {
+	hours := cfg.DailyLimitCooldownHours
+	if hours < 1 || hours > 48 {
+		return 12 * time.Hour
+	}
+	return time.Duration(hours) * time.Hour
+}
 
 // ApplyStartupSettingsEnv loads persisted restart-required fields before the
 // rest of the application initializes. Explicit process environment variables

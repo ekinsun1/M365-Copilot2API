@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence } from "motion/react";
-import { FlaskConical, Play, Search, ExternalLink, Info, CheckCircle2, AlertTriangle } from "lucide-react";
+import { FlaskConical, Play, Search, ExternalLink, Info, CheckCircle2, AlertTriangle, RotateCcw } from "lucide-react";
 import { api } from "../api";
 import { Modal, type PushFn } from "../components";
 import { t } from "../i18n";
@@ -14,10 +14,23 @@ type Account = {
   webSearchEnabled: boolean;
   systemPrompt?: string;
   callCount?: number;
+  rateLimited?: boolean;
+  dailyLimited?: boolean;
   cooldownUntil?: string;
   updatedAt?: string;
   boundProxy?: string;
 };
+
+function formatRemaining(iso?: string): string {
+  if (!iso) return "";
+  const diffSec = Math.floor((new Date(iso).getTime() - Date.now()) / 1000);
+  if (Number.isNaN(diffSec) || diffSec <= 0) return "";
+  const h = Math.floor(diffSec / 3600);
+  const m = Math.floor((diffSec % 3600) / 60);
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m`;
+  return "<1m";
+}
 
 export function AccountsPage({ push }: { push: PushFn }) {
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -180,6 +193,27 @@ export function AccountsPage({ push }: { push: PushFn }) {
     }
   };
 
+  const clearOneCooldown = async (id: string) => {
+    try {
+      await api("/api/accounts/clear-cooldown", { method: "POST", body: JSON.stringify({ id }) });
+      push(t("Cooldown cleared"), "success");
+      await load();
+    } catch (e: any) {
+      push(String(e?.message ?? e), "error");
+    }
+  };
+
+  const clearAllCooldowns = async () => {
+    try {
+      await api("/api/accounts/clear-cooldown", { method: "POST", body: JSON.stringify({}) });
+      push(t("Cooldown cleared"), "success");
+      await load();
+    } catch (e: any) {
+      push(String(e?.message ?? e), "error");
+    }
+  };
+
+  const hasCooling = accounts.some((a) => a.status === "cooldown");
   const msgCls = authMsg?.kind === "success" ? "callout success" : authMsg?.kind === "error" ? "callout warning" : "callout";
 
   return (
@@ -190,6 +224,11 @@ export function AccountsPage({ push }: { push: PushFn }) {
           <p className="page-sub">{t("Authorize and manage Microsoft accounts")}</p>
         </div>
         <div className="page-actions">
+          {hasCooling ? (
+            <button type="button" className="btn" onClick={clearAllCooldowns}>
+              <RotateCcw size={14} /> {t("Clear all cooldowns")}
+            </button>
+          ) : null}
           <button type="button" className="btn primary" onClick={openTest}>
             <FlaskConical size={14} /> {t("Test models")}
           </button>
@@ -314,8 +353,9 @@ export function AccountsPage({ push }: { push: PushFn }) {
                 <tr><td colSpan={8} className="empty">{t("No matching accounts")}</td></tr>
               ) : (
                 visible.map((a) => {
-                  const statusKey = a.status === "online" ? "Online" : a.status === "cooldown" ? "Cooldown" : "Offline";
-                  const badgeCls = a.status === "online" ? "online" : a.status === "cooldown" ? "cooldown" : "offline";
+                  const statusKey = a.status === "online" ? "Online" : a.status === "cooldown" ? (a.dailyLimited ? "Daily limit" : "Cooldown") : "Offline";
+                  const badgeCls = a.status === "online" ? "online" : a.status === "cooldown" ? (a.dailyLimited ? "danger" : "cooldown") : "offline";
+                  const rem = formatRemaining(a.cooldownUntil);
                   return (
                     <tr key={a.id}>
                       <td>
@@ -346,7 +386,7 @@ export function AccountsPage({ push }: { push: PushFn }) {
                         </span>
                         {a.cooldownUntil ? (
                           <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 3 }}>
-                            {new Date(a.cooldownUntil).toLocaleString()}
+                            {rem ? `${t("Auto-release")}: ${rem} · ` : ""}{new Date(a.cooldownUntil).toLocaleString()}
                           </div>
                         ) : null}
                       </td>
@@ -369,7 +409,12 @@ export function AccountsPage({ push }: { push: PushFn }) {
                         </div>
                       </td>
                       <td>
-                        <button type="button" className="btn btn-sm danger" onClick={() => remove(a.id)}>{t("Delete")}</button>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          {a.status === "cooldown" ? (
+                            <button type="button" className="btn btn-sm" onClick={() => clearOneCooldown(a.id)}>{t("Clear cooldown")}</button>
+                          ) : null}
+                          <button type="button" className="btn btn-sm danger" onClick={() => remove(a.id)}>{t("Delete")}</button>
+                        </div>
                       </td>
                     </tr>
                   );

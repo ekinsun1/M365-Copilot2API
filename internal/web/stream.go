@@ -64,17 +64,61 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 	defer cancel()
 	streamSettings := s.settings.get()
-	res, err := s.chatWithAccount(ctx, acc.ID, chathub.Account{AccessToken: acc.AccessToken, OID: acc.OID, TID: acc.TID}, chathub.Request{
+	req := chathub.Request{
 		Text: text, Tone: body.Tone, ConversationID: body.ConversationID, SessionID: body.SessionID, Attachments: body.Attachments,
 		LicenseType: streamSettings.LicenseType, Scenario: streamSettings.Scenario,
 		ConversationSignature: body.ConversationSignature, PreviousMessages: body.PreviousMessages, ConnectedFederatedIDs: body.ConnectedFederatedIDs,
 		FeatureFlags: s.featureFlags(),
-	})
+	}
+	res, err := s.chatWithAccount(ctx, acc.ID, chathub.Account{AccessToken: acc.AccessToken, OID: acc.OID, TID: acc.TID}, req)
+	if err != nil && !explicitAccount && body.ConversationID == "" && isThrottledForFailover(err) {
+		tried := map[string]bool{acc.ID: true}
+		attempted := []string{acc.ID}
+		s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
+		for {
+			next, ok := s.nextHealthyExcluding(tried)
+			if !ok {
+				s.writeFailoverExhausted(w, attempted)
+				return
+			}
+			tried[next.ID] = true
+			attempted = append(attempted, next.ID)
+			ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
+			res2, err2 := s.chatWithAccount(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, req)
+			cancel2()
+			if err2 == nil {
+				s.accountPool.MarkSuccess(next.ID)
+				acc = next
+				res = res2
+				err = nil
+				break
+			}
+			s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
+			if isThrottledForFailover(err2) {
+				err = err2
+				continue
+			}
+			if errors.Is(err2, chathub.ErrImageLimit) && s.accountPool != nil {
+				s.accountPool.MarkImageLimited(next.ID)
+			}
+			err = err2
+			acc = next
+			break
+		}
+		if err != nil && isThrottledForFailover(err) {
+			s.writeFailoverExhausted(w, attempted)
+			return
+		}
+	}
 	if err != nil {
 		if errors.Is(err, chathub.ErrImageLimit) && s.accountPool != nil {
 			s.accountPool.MarkImageLimited(acc.ID)
 		}
 		s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
+		if isThrottledForFailover(err) {
+			s.writeFailoverExhausted(w, []string{acc.ID})
+			return
+		}
 		writeUpstreamError(w, err)
 		return
 	}

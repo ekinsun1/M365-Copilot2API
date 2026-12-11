@@ -307,6 +307,12 @@ const dict: Record<string, Partial<Record<Locale, string>>> = {
   Reset: { "zh-CN": "重置", "zh-TW": "重設", ja: "リセット", ko: "재설정", es: "Restablecer", fr: "Réinitialiser", de: "Zurücksetzen", "pt-BR": "Redefinir", ru: "Сбросить", ar: "إعادة تعيين" },
   "Auto-refreshing every 20s": { "zh-CN": "每 20 秒自动刷新", "zh-TW": "每 20 秒自動重新整理", ja: "20秒ごとに自動更新", ko: "20초마다 자동 새로고침", es: "Actualización cada 20 s", fr: "Actualisation auto 20 s", de: "Auto-Aktualisierung alle 20s", "pt-BR": "Atualiza a cada 20s", ru: "Автообновление 20 с", ar: "تحديث تلقائي كل 20 ث" },
   "No custom mappings configured yet": { "zh-CN": "暂未配置自定义模型映射", "zh-TW": "尚未設定自訂模型映射", ja: "カスタムマッピングはありません", ko: "사용자 지정 매핑이 없습니다", es: "Sin mapeos personalizados", fr: "Aucun mappage personnalisé", de: "Keine eigenen Zuordnungen", "pt-BR": "Sem mapeamentos personalizados", ru: "Пользовательских маппингов нет", ar: "لا توجد تعيينات مخصصة بعد" },
+  "Daily chat limit cooldown (1-48h)": { "zh-CN": "每日聊天限额冷却时长（1-48 小时）", "zh-TW": "每日聊天限額冷卻時長（1-48 小時）", ja: "日次チャット制限クールダウン（1-48時間）", ko: "일일 채팅 제한 쿨다운(1-48시간)", es: "Espera por límite diario (1-48 h)", fr: "Attente limite quotidienne (1-48 h)", de: "Tageslimit-Abklingzeit (1-48 Std.)", "pt-BR": "Espera limite diário (1-48 h)", ru: "Ожидание при дневном лимите (1-48 ч)", ar: "تهدئة الحد اليومي (1-48 س)" },
+  "Daily limit": { "zh-CN": "每日限额冷却", "zh-TW": "每日限額冷卻", ja: "日次上限", ko: "일일 제한", es: "Límite diario", fr: "Limite quotidienne", de: "Tageslimit", "pt-BR": "Limite diário", ru: "Дневной лимит", ar: "الحد اليومي" },
+  "Clear cooldown": { "zh-CN": "解除冷却", "zh-TW": "解除冷卻", ja: "クールダウン解除", ko: "쿨다운 해제", es: "Quitar espera", fr: "Lever l'attente", de: "Sperre aufheben", "pt-BR": "Remover espera", ru: "Снять блокировку", ar: "إلغاء التهدئة" },
+  "Clear all cooldowns": { "zh-CN": "清除全部冷却", "zh-TW": "清除全部冷卻", ja: "全クールダウン解除", ko: "모든 쿨다운 해제", es: "Limpiar todas las esperas", fr: "Lever toutes les attentes", de: "Alle Sperren aufheben", "pt-BR": "Limpar todas as esperas", ru: "Снять все блокировки", ar: "إلغاء كل التهدئات" },
+  "Cooldown cleared": { "zh-CN": "已解除冷却", "zh-TW": "已解除冷卻", ja: "クールダウンを解除しました", ko: "쿨다운이 해제되었습니다", es: "Espera eliminada", fr: "Attente levée", de: "Abklingzeit aufgehoben", "pt-BR": "Espera removida", ru: "Блокировка снята", ar: "تم إلغاء التهدئة" },
+  "Auto-release": { "zh-CN": "自动放行", "zh-TW": "自動放行", ja: "自動解除", ko: "자동 해제", es: "Liberación auto", fr: "Libération auto", de: "Auto-Freigabe", "pt-BR": "Liberação auto", ru: "Автоосвобождение", ar: "تحرير تلقائي" },
 };
 
 let current: Locale = "zh-CN";

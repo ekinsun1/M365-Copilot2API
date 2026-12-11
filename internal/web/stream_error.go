@@ -18,6 +18,8 @@ import (
 // indistinguishable from genuine throttling.
 func streamErrorCode(err error) string {
 	switch {
+	case errors.Is(err, chathub.ErrDailyChatLimit):
+		return "rate_limit_exceeded"
 	case errors.Is(err, chathub.ErrRateLimitNotice):
 		return "rate_limit_exceeded"
 	case errors.Is(err, chathub.ErrOffensiveContent):
@@ -55,7 +57,9 @@ func streamErrorCode(err error) string {
 // caller should return a real HTTP status instead.
 func sseUpstreamError(r *http.Request, flusher http.Flusher, err error) string {
 	msg := upstreamError(err)
-	if IsRateLimited(err) {
+	if errors.Is(err, chathub.ErrDailyChatLimit) {
+		msg = "all accounts reached daily chat limit; try again later"
+	} else if IsRateLimited(err) {
 		msg = "upstream is rate limiting; try again shortly"
 	}
 	if errors.Is(err, chathub.ErrOffensiveContent) {

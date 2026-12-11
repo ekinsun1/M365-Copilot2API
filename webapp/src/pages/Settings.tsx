@@ -29,6 +29,7 @@ const NUM_FIELDS: { key: string; id: string; label: string }[] = [
   { key: "accountConcurrencyLimit", id: "fAcctConc", label: "Account concurrency (1-64)" },
   { key: "rateLimitCooldownSeconds", id: "fCooldown", label: "Rate limit cooldown (5-3600s)" },
   { key: "transientThrottledCooldownSeconds", id: "fTransient", label: "Transient throttle cooldown (5-600s)" },
+  { key: "dailyLimitCooldownHours", id: "fDailyCooldown", label: "Daily chat limit cooldown (1-48h)" },
 ];
 
 type Mapping = {

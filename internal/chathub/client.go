@@ -27,6 +27,8 @@ import (
 // Callers must independently probe the account before marking it unhealthy.
 var ErrRateLimitNotice = errors.New("upstream rate-limit notice")
 
+var ErrDailyChatLimit = errors.New("upstream daily chat limit reached")
+
 var ErrEmptyCompletion = errors.New("upstream returned empty completion; tone may be unavailable for this tenant")
 
 var ErrImageLimit = errors.New("upstream image generation daily limit reached")
@@ -60,6 +62,111 @@ func IsContentPolicyBlock(text string) bool {
 	low := strings.ToLower(text)
 	for _, p := range contentPolicyPatterns {
 		if strings.Contains(low, strings.ToLower(p)) {
+			return true
+		}
+	}
+	return false
+}
+
+func IsDailyChatLimitResultValue(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "outofcredits", "dailylimitexceeded", "dailychatlimit", "dailychatlimitexceeded",
+		"maxturnsperday", "dailyquotaexceeded", "insufficientcredits":
+		return true
+	}
+	return false
+}
+
+var dailyChatLimitChinesePhrases = []string{
+	"每日聊天限制",
+	"今日聊天限制",
+	"当日聊天限制",
+	"每日聊天上限",
+	"今日聊天上限",
+	"每日对话限制",
+	"每日对话上限",
+	"每日對話限制",
+	"每日對話上限",
+	"聊天次数已达上限",
+	"对话次数已达上限",
+	"今日聊天次数已用完",
+	"每日聊天次数已用完",
+	"你已使用每日",
+	"您已使用每日",
+}
+
+var dailyChatLimitEnglishPhrases = []string{
+	"you've used your daily chat limit",
+	"you have used your daily chat limit",
+	"you've reached your daily chat limit",
+	"you have reached your daily chat limit",
+	"reached your daily limit",
+	"used your daily limit",
+	"exceeded your daily limit",
+}
+
+var dailyLimitCanonicalPrefixes = []string{
+	"你已使用每日聊天限制",
+	"您已使用每日聊天限制",
+	"你已达到每日聊天限制",
+	"您已达到每日聊天限制",
+	"已达到每日聊天限制",
+	"已达今日聊天限制",
+	"你已使用每日",
+	"您已使用每日",
+	"you've used your daily chat limit",
+	"you have used your daily chat limit",
+	"you've reached your daily chat limit",
+	"you have reached your daily chat limit",
+}
+
+func normalizeNoticeText(text string) string {
+	return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(text)), " "))
+}
+
+func IsDailyChatLimitNotice(text string) bool {
+	if len(text) == 0 || len(text) > 512 {
+		return false
+	}
+	low := normalizeNoticeText(text)
+	if low == "" {
+		return false
+	}
+	for _, p := range dailyChatLimitChinesePhrases {
+		if strings.Contains(low, p) {
+			return true
+		}
+	}
+	for _, p := range dailyChatLimitEnglishPhrases {
+		if strings.Contains(low, p) {
+			return true
+		}
+	}
+	hasExhaustedVerb := strings.Contains(low, "已达到") || strings.Contains(low, "已使用") || strings.Contains(low, "已达") || strings.Contains(low, "超出") || strings.Contains(low, "用完")
+	hasQuotaNoun := strings.Contains(low, "限制") || strings.Contains(low, "上限") || strings.Contains(low, "额度") || strings.Contains(low, "配额")
+	hasTomorrowHint := strings.Contains(low, "明天") || strings.Contains(low, "明日") || strings.Contains(low, "24 小时") || strings.Contains(low, "24小时") || strings.Contains(low, "明天再试") || strings.Contains(low, "請明天再試")
+	if hasExhaustedVerb && hasQuotaNoun && hasTomorrowHint {
+		return true
+	}
+	if strings.Contains(low, "daily chat limit") && (strings.Contains(low, "tomorrow") || strings.Contains(low, "try again") || strings.Contains(low, "reached") || strings.Contains(low, "used") || strings.Contains(low, "exceeded")) {
+		return true
+	}
+	if strings.Contains(low, "conversation limit") && strings.Contains(low, "tomorrow") {
+		return true
+	}
+	if len(text) <= 256 && (strings.Contains(low, "out of credits") || strings.EqualFold(strings.TrimSpace(text), "OutOfCredits")) {
+		return true
+	}
+	return false
+}
+
+func couldBeDailyLimitPrefix(text string) bool {
+	s := normalizeNoticeText(text)
+	if s == "" || len(s) > 120 {
+		return false
+	}
+	for _, p := range dailyLimitCanonicalPrefixes {
+		if strings.HasPrefix(p, s) {
 			return true
 		}
 	}
@@ -666,12 +773,16 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 	// outside tracing (ported from community PR #86, commit 7ddf077).
 	skippedSnapshots := 0
 	var snapshots snapshotReconciler
+	var heldPrefix string
 	emitSnapshot := func(snapshot string) error {
 		if snapshot == "" {
 			return nil
 		}
 		if chTrace {
 			log.Printf("[trace:emitSnapshot] accepted=%d snapshot=%d", len(snapshots.last), len(snapshot))
+		}
+		if streamed.Len() == 0 && IsDailyChatLimitNotice(snapshot) {
+			return ErrDailyChatLimit
 		}
 		if imageLimitDetected(snapshot) {
 			return ErrImageLimit
@@ -682,6 +793,11 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		if contentPolicyDetected(snapshot) {
 			return ErrOffensiveContent
 		}
+		if streamed.Len() == 0 && !snapshots.seen && couldBeDailyLimitPrefix(snapshot) {
+			heldPrefix = snapshot
+			return nil
+		}
+		heldPrefix = ""
 		suffix, ok := snapshots.Apply(snapshot)
 		if !ok {
 			if snapshots.seen {
@@ -955,6 +1071,10 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 									}
 								}
 							}
+							if author == "bot" && text != "" && streamed.Len() == 0 && (mt == "" || mt == "Error" || mt == "Disengaged") && IsDailyChatLimitNotice(text) {
+								returnConn = false
+								return Result{}, ErrDailyChatLimit
+							}
 							if author == "bot" && mt == "" && text != "" {
 								// ChatHub often sends the first visible text as a full snapshot,
 								// followed by cursor deltas. Emit only the unseen suffix.
@@ -993,6 +1113,10 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 					}
 					if res, ok := item["result"].(map[string]any); ok {
 						rawResult, _ = res["value"].(string)
+						if IsDailyChatLimitResultValue(rawResult) {
+							returnConn = false
+							return Result{}, ErrDailyChatLimit
+						}
 						if imageLimitDetected(rawResult) {
 							returnConn = false
 							return Result{}, ErrImageLimit
@@ -1010,6 +1134,10 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 						}
 						if msg, ok := res["message"].(string); ok {
 							final = msg
+							if IsDailyChatLimitNotice(final) {
+								returnConn = false
+								return Result{}, ErrDailyChatLimit
+							}
 							if imageLimitDetected(final) {
 								returnConn = false
 								return Result{}, ErrImageLimit
@@ -1041,9 +1169,17 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 				// before finalizeText delivers a missing tail. The type-2
 				// handler already rejects notice finals, so this only fires
 				// on frame-order anomalies.
+				if IsDailyChatLimitNotice(final) || IsDailyChatLimitNotice(heldPrefix) {
+					returnConn = false
+					return Result{}, ErrDailyChatLimit
+				}
 				if rateLimited(final) {
 					returnConn = false
 					return Result{}, ErrRateLimitNotice
+				}
+				if heldPrefix != "" && final == "" {
+					final = heldPrefix
+					heldPrefix = ""
 				}
 				text, ferr := finalizeText(streamed.String(), final, skippedSnapshots, emitDelta)
 				if ferr != nil {
@@ -1052,6 +1188,10 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 				}
 				if text == "" {
 					text = strings.Join(deltas, "")
+				}
+				if IsDailyChatLimitNotice(text) {
+					returnConn = false
+					return Result{}, ErrDailyChatLimit
 				}
 				if imageLimitDetected(text) {
 					returnConn = false

@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +20,7 @@ type ErrorCategory string
 
 const (
 	CategoryQuota429           ErrorCategory = "QUOTA_429"
+	CategoryDailyChatLimit     ErrorCategory = "DAILY_CHAT_LIMIT"
 	CategoryOverload503        ErrorCategory = "OVERLOAD_503"
 	CategoryAuthExpired401     ErrorCategory = "AUTH_EXPIRED_401"
 	CategoryForbidden403       ErrorCategory = "FORBIDDEN_403"
@@ -56,6 +59,9 @@ func ClassifyError(err error) ErrorCategory {
 	}
 	if errors.Is(err, context.Canceled) {
 		return CategoryClientCanceled
+	}
+	if errors.Is(err, chathub.ErrDailyChatLimit) {
+		return CategoryDailyChatLimit
 	}
 	if errors.Is(err, chathub.ErrRateLimitNotice) {
 		return CategoryQuota429
@@ -197,7 +203,7 @@ func IsRateLimited(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, chathub.ErrRateLimitNotice) {
+	if errors.Is(err, chathub.ErrDailyChatLimit) || errors.Is(err, chathub.ErrRateLimitNotice) {
 		return true
 	}
 	var httpErr *UpstreamHTTPError
@@ -313,6 +319,8 @@ func envIntTransient() int {
 
 func CooldownForCategory(cat ErrorCategory, retryAfter int, attempt int) time.Duration {
 	switch cat {
+	case CategoryDailyChatLimit:
+		return 12 * time.Hour
 	case CategoryQuota429:
 		if retryAfter > 0 {
 			d := time.Duration(retryAfter) * time.Second
@@ -478,6 +486,7 @@ type accountHealth struct {
 	cooldown               map[string]time.Time
 	authFail               map[string]bool
 	limited                map[string]bool
+	dailyLimited           map[string]bool
 	calls                  map[string]uint64
 	imageLimited           map[string]bool
 	imageLimitUntil        map[string]time.Time
@@ -488,14 +497,25 @@ type accountHealth struct {
 	quotaAttempts          map[string]int
 	lastCategory           ErrorCategory
 	lastCategoryAt         time.Time
+	persistPath            string
+	dailyCooldownFn        func() time.Duration
+}
+
+type persistedDailyCooldowns struct {
+	Cooldowns map[string]time.Time `json:"cooldowns"`
 }
 
 func newAccountHealth() *accountHealth {
+	return newAccountHealthWithConfig("", nil)
+}
+
+func newAccountHealthWithConfig(persistPath string, dailyCooldownFn func() time.Duration) *accountHealth {
 	ResetGlobalCircuit()
-	return &accountHealth{
+	h := &accountHealth{
 		cooldown:               map[string]time.Time{},
 		authFail:               map[string]bool{},
 		limited:                map[string]bool{},
+		dailyLimited:           map[string]bool{},
 		calls:                  map[string]uint64{},
 		imageLimited:           map[string]bool{},
 		imageLimitUntil:        map[string]time.Time{},
@@ -504,7 +524,64 @@ func newAccountHealth() *accountHealth {
 		lastThrottling:         map[string]any{},
 		authFailReason:         map[string]string{},
 		quotaAttempts:          map[string]int{},
+		persistPath:            strings.TrimSpace(persistPath),
+		dailyCooldownFn:        dailyCooldownFn,
 	}
+	h.loadPersistedDailyCooldowns()
+	return h
+}
+
+func (h *accountHealth) dailyCooldownDuration() time.Duration {
+	if h != nil && h.dailyCooldownFn != nil {
+		d := h.dailyCooldownFn()
+		if d >= time.Hour && d <= 48*time.Hour {
+			return d
+		}
+	}
+	return 12 * time.Hour
+}
+
+func (h *accountHealth) loadPersistedDailyCooldowns() {
+	if h == nil || h.persistPath == "" {
+		return
+	}
+	b, err := os.ReadFile(h.persistPath)
+	if err != nil {
+		return
+	}
+	var data persistedDailyCooldowns
+	if json.Unmarshal(b, &data) != nil || len(data.Cooldowns) == 0 {
+		return
+	}
+	now := time.Now()
+	for id, until := range data.Cooldowns {
+		if id != "" && now.Before(until) {
+			h.cooldown[id] = until
+			h.limited[id] = true
+			h.dailyLimited[id] = true
+		}
+	}
+}
+
+func (h *accountHealth) persistDailyCooldownsLocked() {
+	if h == nil || h.persistPath == "" {
+		return
+	}
+	now := time.Now()
+	out := persistedDailyCooldowns{Cooldowns: map[string]time.Time{}}
+	for id := range h.dailyLimited {
+		if until, ok := h.cooldown[id]; ok && now.Before(until) {
+			out.Cooldowns[id] = until
+		}
+	}
+	b, err := json.MarshalIndent(out, "", "  ")
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(h.persistPath), 0700); err != nil {
+		return
+	}
+	_ = writeFileAtomic(h.persistPath, b, 0600)
 }
 
 // LastCategory reports the most recent failure category recorded by
@@ -537,8 +614,10 @@ func (h *accountHealth) cleanupExpiredCooldownLocked(accountID string) {
 		return
 	}
 	wasRateLimited := h.limited[accountID]
+	wasDailyLimited := h.dailyLimited[accountID]
 	delete(h.cooldown, accountID)
 	delete(h.limited, accountID)
+	delete(h.dailyLimited, accountID)
 	delete(h.authFail, accountID)
 	delete(h.authFailReason, accountID)
 	delete(h.imageLimited, accountID)
@@ -551,6 +630,10 @@ func (h *accountHealth) cleanupExpiredCooldownLocked(accountID string) {
 	}
 	if t, ok := h.imageGenSystemCooldown[accountID]; ok && time.Now().After(t) {
 		delete(h.imageGenSystemCooldown, accountID)
+	}
+	if wasDailyLimited {
+		log.Printf("[daily-limit] account=%s cooldown expired, auto-released", accountID)
+		h.persistDailyCooldownsLocked()
 	}
 }
 
@@ -582,6 +665,55 @@ func (h *accountHealth) RateLimited(accountID string) bool {
 	defer h.mu.Unlock()
 	h.cleanupExpiredCooldownLocked(accountID)
 	return h.limited[accountID]
+}
+
+func (h *accountHealth) MarkDailyLimited(accountID string, d time.Duration) {
+	if h == nil || accountID == "" {
+		return
+	}
+	if d <= 0 {
+		d = h.dailyCooldownDuration()
+	}
+	until := time.Now().Add(d)
+	h.mu.Lock()
+	h.limited[accountID] = true
+	h.dailyLimited[accountID] = true
+	delete(h.authFail, accountID)
+	delete(h.authFailReason, accountID)
+	h.cooldown[accountID] = until
+	h.persistDailyCooldownsLocked()
+	h.mu.Unlock()
+	log.Printf("[daily-limit] account=%s cooling down for %v until=%s", accountID, d, until.UTC().Format(time.RFC3339))
+}
+
+func (h *accountHealth) DailyLimited(accountID string) bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.cleanupExpiredCooldownLocked(accountID)
+	return h.dailyLimited[accountID]
+}
+
+func (h *accountHealth) ClearCooldown(accountID string) {
+	if h == nil || accountID == "" {
+		return
+	}
+	h.mu.Lock()
+	wasDailyLimited := h.dailyLimited[accountID]
+	delete(h.cooldown, accountID)
+	delete(h.limited, accountID)
+	delete(h.dailyLimited, accountID)
+	delete(h.authFail, accountID)
+	delete(h.authFailReason, accountID)
+	delete(h.quotaAttempts, accountID)
+	delete(h.imageLimited, accountID)
+	delete(h.imageLimitUntil, accountID)
+	if wasDailyLimited {
+		h.persistDailyCooldownsLocked()
+	}
+	h.mu.Unlock()
 }
 
 func (h *accountHealth) MarkImageLimited(accountID string) {
@@ -705,6 +837,20 @@ func (h *accountHealth) MarkFailure(accountID string, err error, window time.Dur
 		h.mu.Unlock()
 		return
 	}
+	if cat == CategoryDailyChatLimit {
+		cd := h.dailyCooldownDuration()
+		until := time.Now().Add(cd)
+		h.mu.Lock()
+		h.limited[accountID] = true
+		h.dailyLimited[accountID] = true
+		delete(h.authFail, accountID)
+		delete(h.authFailReason, accountID)
+		h.cooldown[accountID] = until
+		h.persistDailyCooldownsLocked()
+		h.mu.Unlock()
+		log.Printf("[daily-limit] account=%s cooling down for %v until=%s", accountID, cd, until.UTC().Format(time.RFC3339))
+		return
+	}
 	// 429 keeps the upstream-advised window: RetryAfter wins when present,
 	// otherwise the backoff grows with consecutive attempts. MarkSuccess clears
 	// quotaAttempts, so a recovered account returns to the short base window.
@@ -815,6 +961,7 @@ func (h *accountHealth) MarkFailure(accountID string, err error, window time.Dur
 func (h *accountHealth) MarkSuccess(accountID string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	wasDailyLimited := h.dailyLimited[accountID]
 	imageLimited := h.imageLimited[accountID]
 	imageLimitUntil := h.imageLimitUntil[accountID]
 	imageGenCooldown := h.imageGenCooldownUntil[accountID]
@@ -822,8 +969,12 @@ func (h *accountHealth) MarkSuccess(accountID string) {
 	delete(h.cooldown, accountID)
 	delete(h.authFail, accountID)
 	delete(h.limited, accountID)
+	delete(h.dailyLimited, accountID)
 	delete(h.authFailReason, accountID)
 	delete(h.quotaAttempts, accountID)
+	if wasDailyLimited {
+		h.persistDailyCooldownsLocked()
+	}
 	GlobalCircuitRecord(nil)
 	if imageLimited && time.Now().Before(imageLimitUntil) {
 		h.imageLimited[accountID] = true
@@ -903,6 +1054,9 @@ func (h *accountHealth) Snapshot() map[string]map[string]any {
 	for id := range h.limited {
 		ids[id] = true
 	}
+	for id := range h.dailyLimited {
+		ids[id] = true
+	}
 	for id := range h.imageLimited {
 		ids[id] = true
 	}
@@ -938,6 +1092,9 @@ func (h *accountHealth) Snapshot() map[string]map[string]any {
 		}
 		if h.limited[id] {
 			m["limited"] = true
+		}
+		if h.dailyLimited[id] {
+			m["dailyLimited"] = true
 		}
 		if h.imageLimited[id] {
 			m["imageLimited"] = true
@@ -975,9 +1132,11 @@ func (h *accountHealth) Snapshot() map[string]map[string]any {
 func (h *accountHealth) ClearAllCooldowns() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	hadDaily := len(h.dailyLimited) > 0
 	h.cooldown = map[string]time.Time{}
 	h.authFail = map[string]bool{}
 	h.limited = map[string]bool{}
+	h.dailyLimited = map[string]bool{}
 	h.calls = map[string]uint64{}
 	h.imageLimited = map[string]bool{}
 	h.imageLimitUntil = map[string]time.Time{}
@@ -986,6 +1145,9 @@ func (h *accountHealth) ClearAllCooldowns() {
 	h.lastThrottling = map[string]any{}
 	h.authFailReason = map[string]string{}
 	h.quotaAttempts = map[string]int{}
+	if hadDaily {
+		h.persistDailyCooldownsLocked()
+	}
 	ResetGlobalCircuit()
 }
 
