@@ -7,7 +7,7 @@ import (
 	"unicode/utf8"
 )
 
-func toolResponseTokenUsage(calls []detectedToolCall, res chathub.Result) (int, int) {
+func toolResponseTokenUsage(calls []detectedToolCall, res chathub.Result) (int64, int64) {
 	pt := EstimateTokens(res.Text)
 	for _, tc := range calls {
 		pt += EstimateTokens(string(tc.Arguments))
