@@ -61,14 +61,14 @@ func codexModelMessages() map[string]any {
 }
 
 var gatewayModels = []modelSpec{
-	{ID: "gpt-5.2", Owner: "microsoft-365", Tools: true},
-	{ID: "gpt-5.2-reasoning", Owner: "microsoft-365", Tools: true},
-	{ID: "gpt-5.3", Owner: "microsoft-365", Tools: true},
-	{ID: "gpt-5.4", Owner: "microsoft-365", Tools: true},
-	{ID: "gpt-5.4-reasoning", Owner: "microsoft-365", Tools: true},
-	{ID: "gpt-5.5", Owner: "microsoft-365", Tools: true},
-	{ID: "gpt-5.5-reasoning", Owner: "microsoft-365", Tools: true},
-	{ID: "gpt-5.6-reasoning", Owner: "microsoft-365", Tools: true},
+	{ID: "gpt-5.6", Owner: "microsoft-365", DisplayName: "GPT-5.6", DefaultReasoningLevel: "low", Tools: true},
+	{ID: "gpt-5.6-reasoning", Owner: "microsoft-365", DisplayName: "GPT-5.6 Reasoning", DefaultReasoningLevel: "medium", Tools: true},
+	{ID: "copilot-auto", Owner: "microsoft-365", DisplayName: "Copilot Auto", DefaultReasoningLevel: "medium", Tools: true},
+	{ID: "copilot-quick", Owner: "microsoft-365", DisplayName: "Copilot Quick", DefaultReasoningLevel: "low", Tools: true},
+	{ID: "copilot-think", Owner: "microsoft-365", DisplayName: "Copilot Think Deeper", DefaultReasoningLevel: "high", Tools: true},
+	{ID: "grok-auto", Owner: "microsoft-365", DisplayName: "Grok Auto", DefaultReasoningLevel: "medium", Tools: true},
+	{ID: "muse-spark", Owner: "microsoft-365", DisplayName: "Muse Spark", DefaultReasoningLevel: "medium", Tools: true},
+	{ID: "critique", Owner: "microsoft-365", DisplayName: "Critique", DefaultReasoningLevel: "medium", Tools: true},
 	{ID: "flux-3", Owner: "microsoft-365", DisplayName: "Flux 3", Image: true},
 	{ID: "flux-4", Owner: "microsoft-365", DisplayName: "Flux 4", Image: true},
 	{ID: "claude-sonnet", Owner: "anthropic-via-microsoft-365", Tools: true},
@@ -101,7 +101,7 @@ func isKnownPublicModel(model string) bool {
 		}
 	}
 	switch id {
-	case "claude", "gpt-5.4-quick", "gpt-5.3-think-deeper":
+	case "claude":
 		return true
 	}
 	return false
@@ -126,11 +126,9 @@ func validUpstreamTone(tone string) bool {
 
 func knownUpstreamTones() []string {
 	return []string{
-		"Magic", "Gpt_5_2_Auto", "Gpt_5_2_Chat", "Gpt_5_2_Reasoning",
-		"Gpt_5_3_Chat", "Gpt_5_3_Reasoning",
-		"Gpt_5_4_Chat", "Gpt_5_4_Reasoning",
-		"Gpt_5_5_Chat", "Gpt_5_5_Reasoning",
-		"Gpt_5_6_Reasoning",
+		"Magic", "Chat", "Reasoning",
+		"Gpt_5_6_Chat", "Gpt_5_6_Reasoning",
+		"Grok_Auto", "Muse_Spark", "Critique",
 		"Claude_Sonnet", "Claude_Sonnet_Reasoning",
 	}
 }
@@ -189,7 +187,7 @@ func fetchUpstreamTones() []string {
 	}
 	bundle, _ := io.ReadAll(io.LimitReader(resp2.Body, 4<<20))
 	resp2.Body.Close()
-	toneRe := regexp.MustCompile(`(?:Gpt_[0-9]_[0-9]_[A-Za-z_]+|Claude_[A-Za-z0-9_]+|Magic)`)
+	toneRe := regexp.MustCompile(`(?:Gpt_[0-9]+_[A-Za-z0-9_]+|Claude_[A-Za-z0-9_]+|Grok_[A-Za-z0-9_]+|Muse_Spark|Critique|Magic|Chat|Reasoning)`)
 	matches := toneRe.FindAllString(string(bundle), -1)
 	seen := map[string]bool{}
 	for _, t := range matches {
@@ -292,18 +290,12 @@ func reasoningTone(model, effort string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(model)) {
 	case "claude", "claude-sonnet":
 		return "Claude_Sonnet_Reasoning", nil
-	case "gpt-5.2":
-		return "Gpt_5_2_Reasoning", nil
-	case "gpt-5.3":
-		return "Gpt_5_3_Reasoning", nil
-	case "gpt-5.4":
-		return "Gpt_5_4_Reasoning", nil
-	case "gpt-5.5":
-		return "Gpt_5_5_Reasoning", nil
 	case "gpt-5.6":
 		return "Gpt_5_6_Reasoning", nil
+	case "copilot-auto", "copilot-quick", "copilot-think", "grok-auto", "muse-spark", "critique":
+		return base, nil
 	default:
-		return "Gpt_5_5_Reasoning", nil
+		return "Gpt_5_6_Reasoning", nil
 	}
 }
 func modelCatalog() []map[string]any {

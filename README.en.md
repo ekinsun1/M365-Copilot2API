@@ -341,13 +341,15 @@ The gateway ships with a default model mapping (you can add/remove entries and a
 
 | Model | Default reasoning level | Notes |
 |------|-------------|------|
+| `gpt-5.6` | `low` | Fast model (`reasoning_effort` can switch to reasoning) |
 | `gpt-5.6-reasoning` | `medium` | Reasoning model |
-| `gpt-5.5` / `gpt-5.4` / `gpt-5.3` / `gpt-5.2` | `medium` | Fast models (`reasoning_effort` can switch levels) |
+| `copilot-auto` / `copilot-quick` / `copilot-think` | `medium` / `low` / `high` | Official Copilot selector modes (`Magic` / `Chat` / `Reasoning`) |
+| `grok-auto` / `muse-spark` / `critique` | `medium` | Verified M365 backend models |
 | `flux-3` / `flux-4` | - | Image-generation models (go through the real `/v1/images` image pipeline) |
 
 - Model mapping translates public model names into the upstream tone; the console lets you add/remove mappings and adjust the default reasoning level.
 - Reasoning intensity is adjusted via the OpenAI-compatible `reasoning_effort` parameter (`none/minimal/low/medium/high/xhigh`); fake model names are no longer used to distinguish levels.
-- New model names that may go live under M365 subscriptions (e.g., `gpt-5.2`, `gpt-5.4`, the `codex` family) are subject to the actual catalog, and can be imported via console configuration.
+- New model names that may go live under M365 subscriptions are subject to the actual catalog, and can be imported via console configuration.
 
 ## How context-key session reuse works
 

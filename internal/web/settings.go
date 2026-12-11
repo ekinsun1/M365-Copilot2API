@@ -27,11 +27,14 @@ var defaultModelMappings = []modelMapping{}
 var publicModelID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 
 var configurableCodexModels = []string{
-	"gpt-5.2",
-	"gpt-5.4",
-	"gpt-5.4-mini",
-	"gpt-5.5",
+	"gpt-5.6",
 	"gpt-5.6-reasoning",
+	"copilot-auto",
+	"copilot-quick",
+	"copilot-think",
+	"grok-auto",
+	"muse-spark",
+	"critique",
 	"flux-3",
 	"flux-4",
 	"codex-auto-review",

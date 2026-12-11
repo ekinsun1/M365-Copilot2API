@@ -181,8 +181,8 @@ func TestConfiguredModelMappingsDriveCatalogAndRouting(t *testing.T) {
 	if tone, ok := configuredModelTone("gpt-5.6-sol", mappings); !ok || tone != "Gpt_5_6_Reasoning" {
 		t.Fatalf("tone=%q ok=%t", tone, ok)
 	}
-	override := configuredModelSpecs([]modelMapping{{PublicModel: "gpt-5.5", UpstreamTone: "Gpt_5_5_Reasoning", DisplayName: "GPT-5.5", DefaultReasoningLevel: "high"}})
-	if len(override) != len(gatewayModels) || override[5].DefaultReasoningLevel != "high" {
+	override := configuredModelSpecs([]modelMapping{{PublicModel: "gpt-5.6", UpstreamTone: "Gpt_5_6_Reasoning", DisplayName: "GPT-5.6", DefaultReasoningLevel: "high"}})
+	if len(override) != len(gatewayModels) || override[0].ID != "gpt-5.6" || override[0].DefaultReasoningLevel != "high" {
 		t.Fatalf("built-in override=%#v", override)
 	}
 }
@@ -191,18 +191,57 @@ func TestReasoningEffortRouting(t *testing.T) {
 	cases := []struct{ model, effort, want string }{
 		{"claude-sonnet", "none", "Claude_Sonnet"},
 		{"claude-sonnet", "high", "Claude_Sonnet_Reasoning"},
-		{"gpt-5.5", "low", "Gpt_5_5_Chat"},
-		{"gpt-5.5", "medium", "Gpt_5_5_Reasoning"},
+		{"gpt-5.6", "low", "Gpt_5_6_Chat"},
+		{"gpt-5.6", "medium", "Gpt_5_6_Reasoning"},
 		{"gpt-5.6-reasoning", "none", "Gpt_5_6_Reasoning"},
+		{"copilot-auto", "low", "Magic"},
+		{"copilot-auto", "high", "Magic"},
+		{"copilot-quick", "low", "Chat"},
+		{"copilot-quick", "high", "Chat"},
+		{"copilot-think", "low", "Reasoning"},
+		{"copilot-think", "high", "Reasoning"},
+		{"grok-auto", "low", "Grok_Auto"},
+		{"grok-auto", "high", "Grok_Auto"},
+		{"muse-spark", "low", "Muse_Spark"},
+		{"muse-spark", "high", "Muse_Spark"},
+		{"critique", "low", "Critique"},
+		{"critique", "high", "Critique"},
 	}
 	for _, tc := range cases {
 		got, err := reasoningTone(tc.model, tc.effort)
 		if err != nil || got != tc.want {
-			t.Fatalf("%s/%s got=%q err=%v", tc.model, tc.effort, got, err)
+			t.Fatalf("%s/%s got=%q err=%v want=%q", tc.model, tc.effort, got, err, tc.want)
 		}
 	}
 	if _, err := reasoningTone("gpt-5.6-reasoning", "extreme"); err == nil {
 		t.Fatal("invalid effort accepted")
+	}
+}
+
+func TestModelCatalogExcludesLegacyGPTAndIncludesVerifiedModels(t *testing.T) {
+	seen := map[string]bool{}
+	for _, model := range modelCatalog() {
+		id, _ := model["id"].(string)
+		seen[id] = true
+	}
+	for _, legacy := range []string{
+		"gpt-5.2", "gpt-5.2-reasoning",
+		"gpt-5.3",
+		"gpt-5.4", "gpt-5.4-reasoning",
+		"gpt-5.5", "gpt-5.5-reasoning",
+	} {
+		if seen[legacy] {
+			t.Fatalf("legacy GPT model %q should not be in catalog", legacy)
+		}
+	}
+	for _, want := range []string{
+		"gpt-5.6", "gpt-5.6-reasoning",
+		"copilot-auto", "copilot-quick", "copilot-think",
+		"grok-auto", "muse-spark", "critique",
+	} {
+		if !seen[want] {
+			t.Fatalf("expected verified model %q missing from catalog", want)
+		}
 	}
 }
 

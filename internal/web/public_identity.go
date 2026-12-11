@@ -164,6 +164,8 @@ func publicIdentityAnswerForModel(requestedModel, language string) string {
 		family = "GPT-5"
 	case strings.HasPrefix(strings.ToLower(model), "claude-"):
 		family = "Claude"
+	case strings.HasPrefix(strings.ToLower(model), "grok-"):
+		family = "Grok"
 	}
 	switch language {
 	case "ja":
