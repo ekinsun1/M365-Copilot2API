@@ -3,19 +3,21 @@ package web
 import "testing"
 
 func TestClaudeModelAdvertisesToolCapability(t *testing.T) {
-	var found int
-	for _, m := range modelCatalog() {
-		if m["id"] != "claude-sonnet" && m["id"] != "claude-sonnet-reasoning" {
-			continue
+	catalog := modelCatalog()
+	if len(catalog) != 1 {
+		t.Fatalf("expected 1 model in catalog, got %d: %#v", len(catalog), catalog)
+	}
+	for _, m := range catalog {
+		if m["id"] == "claude-sonnet" || m["id"] == "claude-sonnet-reasoning" {
+			t.Fatalf("removed model %q should not be in catalog", m["id"])
 		}
-		found++
+		if m["id"] != "gpt-5.6-reasoning" {
+			t.Fatalf("unexpected model in catalog: %#v", m)
+		}
 		caps, ok := m["capabilities"].(map[string]any)
 		if !ok || caps["tools"] != true {
-			t.Fatalf("Claude model does not advertise tools: %#v", m)
+			t.Fatalf("model does not advertise tools: %#v", m)
 		}
-	}
-	if found != 2 {
-		t.Fatalf("expected two Claude models, found %d", found)
 	}
 }
 

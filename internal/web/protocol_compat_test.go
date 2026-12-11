@@ -113,17 +113,17 @@ func TestResponsesRequestMetadataAndNewConversation(t *testing.T) {
 }
 
 func TestIsKnownPublicModel(t *testing.T) {
+	if !isKnownPublicModel("gpt-5.6-reasoning") {
+		t.Fatal(`known model "gpt-5.6-reasoning" reported unknown`)
+	}
 	for _, id := range []string{
-		"gpt-5.6", "gpt-5.6-reasoning",
+		"gpt-5.6",
 		"copilot-auto", "copilot-quick", "copilot-think",
 		"grok-auto", "muse-spark", "critique",
-		"flux-3", "claude",
+		"flux-3", "flux-4",
+		"claude", "claude-sonnet", "claude-sonnet-reasoning",
+		"gpt-5.5", "gpt-5.4", "gpt-5.2", "grok-4.6",
 	} {
-		if !isKnownPublicModel(id) {
-			t.Fatalf("known model %q reported unknown", id)
-		}
-	}
-	for _, id := range []string{"gpt-5.5", "gpt-5.4", "gpt-5.2", "grok-4.6"} {
 		if isKnownPublicModel(id) {
 			t.Fatalf("removed/unknown model %q reported known", id)
 		}

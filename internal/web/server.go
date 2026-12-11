@@ -1625,30 +1625,8 @@ type responseFormat struct {
 }
 
 func modelTone(model string) string {
-	switch strings.ToLower(strings.TrimSpace(model)) {
-	case "gpt-5.6":
-		return "Gpt_5_6_Chat"
-	case "gpt-5.6-reasoning":
-		return "Gpt_5_6_Reasoning"
-	case "copilot-auto":
-		return "Magic"
-	case "copilot-quick":
-		return "Chat"
-	case "copilot-think":
-		return "Reasoning"
-	case "grok-auto":
-		return "Grok_Auto"
-	case "muse-spark":
-		return "Muse_Spark"
-	case "critique":
-		return "Critique"
-	case "claude", "claude-sonnet":
-		return "Claude_Sonnet"
-	case "claude-sonnet-reasoning":
-		return "Claude_Sonnet_Reasoning"
-	default:
-		return "Magic"
-	}
+	// Only GPT-5.6 Reasoning is exposed; route built-in and fallback requests to Gpt_5_6_Reasoning.
+	return "Gpt_5_6_Reasoning"
 }
 
 func sseRaw(ctx context.Context, w http.ResponseWriter, f http.Flusher, payload string) error {

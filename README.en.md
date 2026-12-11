@@ -341,11 +341,7 @@ The gateway ships with a default model mapping (you can add/remove entries and a
 
 | Model | Default reasoning level | Notes |
 |------|-------------|------|
-| `gpt-5.6` | `low` | Fast model (`reasoning_effort` can switch to reasoning) |
-| `gpt-5.6-reasoning` | `medium` | Reasoning model |
-| `copilot-auto` / `copilot-quick` / `copilot-think` | `medium` / `low` / `high` | Official Copilot selector modes (`Magic` / `Chat` / `Reasoning`) |
-| `grok-auto` / `muse-spark` / `critique` | `medium` | Verified M365 backend models |
-| `flux-3` / `flux-4` | - | Image-generation models (go through the real `/v1/images` image pipeline) |
+| `gpt-5.6-reasoning` | `medium` | GPT-5.6 Reasoning model |
 
 - Model mapping translates public model names into the upstream tone; the console lets you add/remove mappings and adjust the default reasoning level.
 - Reasoning intensity is adjusted via the OpenAI-compatible `reasoning_effort` parameter (`none/minimal/low/medium/high/xhigh`); fake model names are no longer used to distinguish levels.

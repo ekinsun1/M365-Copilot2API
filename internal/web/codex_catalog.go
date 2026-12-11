@@ -61,18 +61,7 @@ func codexModelMessages() map[string]any {
 }
 
 var gatewayModels = []modelSpec{
-	{ID: "gpt-5.6", Owner: "microsoft-365", DisplayName: "GPT-5.6", DefaultReasoningLevel: "low", Tools: true},
 	{ID: "gpt-5.6-reasoning", Owner: "microsoft-365", DisplayName: "GPT-5.6 Reasoning", DefaultReasoningLevel: "medium", Tools: true},
-	{ID: "copilot-auto", Owner: "microsoft-365", DisplayName: "Copilot Auto", DefaultReasoningLevel: "medium", Tools: true},
-	{ID: "copilot-quick", Owner: "microsoft-365", DisplayName: "Copilot Quick", DefaultReasoningLevel: "low", Tools: true},
-	{ID: "copilot-think", Owner: "microsoft-365", DisplayName: "Copilot Think Deeper", DefaultReasoningLevel: "high", Tools: true},
-	{ID: "grok-auto", Owner: "microsoft-365", DisplayName: "Grok Auto", DefaultReasoningLevel: "medium", Tools: true},
-	{ID: "muse-spark", Owner: "microsoft-365", DisplayName: "Muse Spark", DefaultReasoningLevel: "medium", Tools: true},
-	{ID: "critique", Owner: "microsoft-365", DisplayName: "Critique", DefaultReasoningLevel: "medium", Tools: true},
-	{ID: "flux-3", Owner: "microsoft-365", DisplayName: "Flux 3", Image: true},
-	{ID: "flux-4", Owner: "microsoft-365", DisplayName: "Flux 4", Image: true},
-	{ID: "claude-sonnet", Owner: "anthropic-via-microsoft-365", Tools: true},
-	{ID: "claude-sonnet-reasoning", Owner: "anthropic-via-microsoft-365", Tools: true},
 }
 
 // isImageModel reports whether a public model id routes to the image
@@ -100,10 +89,6 @@ func isKnownPublicModel(model string) bool {
 			return true
 		}
 	}
-	switch id {
-	case "claude":
-		return true
-	}
 	return false
 }
 
@@ -126,8 +111,9 @@ func validUpstreamTone(tone string) bool {
 
 func knownUpstreamTones() []string {
 	return []string{
+		"Gpt_5_6_Reasoning",
 		"Magic", "Chat", "Reasoning",
-		"Gpt_5_6_Chat", "Gpt_5_6_Reasoning",
+		"Gpt_5_6_Chat",
 		"Grok_Auto", "Muse_Spark", "Critique",
 		"Claude_Sonnet", "Claude_Sonnet_Reasoning",
 	}
@@ -272,31 +258,13 @@ func normalizeReasoningEffort(e string) (string, error) {
 	return "", fmt.Errorf("unsupported reasoning effort %q; use none, minimal, low, medium, high, or xhigh", e)
 }
 func reasoningTone(model, effort string) (string, error) {
-	e, err := normalizeReasoningEffort(effort)
-	if err != nil {
+	if _, err := normalizeReasoningEffort(effort); err != nil {
 		return "", err
 	}
 	if tone, ok := configuredModelTone(model, currentSettings().ModelMappings); ok {
 		return tone, nil
 	}
-	base := modelTone(model)
-	// Explicit reasoning aliases are never silently downgraded by a generic client default.
-	if strings.Contains(strings.ToLower(model), "reasoning") {
-		return base, nil
-	}
-	if e == "" || e == "none" || e == "minimal" || e == "low" {
-		return base, nil
-	}
-	switch strings.ToLower(strings.TrimSpace(model)) {
-	case "claude", "claude-sonnet":
-		return "Claude_Sonnet_Reasoning", nil
-	case "gpt-5.6":
-		return "Gpt_5_6_Reasoning", nil
-	case "copilot-auto", "copilot-quick", "copilot-think", "grok-auto", "muse-spark", "critique":
-		return base, nil
-	default:
-		return "Gpt_5_6_Reasoning", nil
-	}
+	return modelTone(model), nil
 }
 func modelCatalog() []map[string]any {
 	l := configuredModelLimits()
