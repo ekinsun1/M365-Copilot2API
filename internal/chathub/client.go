@@ -204,9 +204,10 @@ type Request struct {
 	Attachments           []Attachment
 	Tools                 []Tool
 	ToolChoice            any
-	MCPServerURL          string
-	DisableWebSearch      bool
-	Started               bool
+	MCPServerURL           string
+	DisableWebSearch       bool
+	DisableCodeInterpreter bool
+	Started                bool
 	ConversationSignature string
 	PreviousMessages      []ContextMessage
 	LicenseType           string
@@ -498,16 +499,26 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 	returnConn := false
 	var readerDone <-chan struct{}
 	defer func() {
-		if returnConn && conn != nil && c.Pool != nil && poolEligible {
-			if readerDone != nil {
-				_ = conn.SetReadDeadline(time.Now())
-				<-readerDone
-			}
-			_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			c.Pool.Return(acc.OID, acc.TID, conn)
-		} else if conn != nil {
-			conn.Close()
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if readerDone != nil {
+			<-readerDone
+		}
+		// Never return an already-used WebSocket back to the pool: closing or
+		// interrupting its reader leaves gorilla/websocket with a sticky readErr,
+		// poisoning the next caller with an immediate WS_READ_TIMEOUT. Replenish
+		// with a freshly dialed, clean pre-warmed connection instead.
+		if returnConn && c.Pool != nil && poolEligible {
+			go func() {
+				warmCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				warmReqID := uuid.NewString()
+				warmSID := uuid.NewString()
+				warmCID := uuid.NewString()
+				warmURL, _ := BuildWSURLWithOptions(acc, warmSID, warmCID, warmReqID, req.LicenseType, req.Scenario, req.DisableMemory)
+				c.Pool.Warm(warmCtx, acc, warmURL)
+			}()
 		}
 	}()
 
@@ -1089,17 +1100,6 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 					Images:                    imageURLs(events),
 					Timestamps:                ts,
 				}
-				if c.Pool != nil {
-					go func() {
-						warmCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-						defer cancel()
-						warmReqID := uuid.NewString()
-						warmSID := uuid.NewString()
-						warmCID := uuid.NewString()
-						warmURL, _ := BuildWSURL(acc, warmSID, warmCID, warmReqID, req.LicenseType, req.Scenario)
-						c.Pool.Warm(warmCtx, acc, warmURL)
-					}()
-				}
 				return result, nil
 			}
 		}
@@ -1334,6 +1334,12 @@ func (c *Client) uploadAttachments(ctx context.Context, acc Account, conversatio
 	return nil
 }
 
+func shouldDisableCodeInterpreter(req Request) bool {
+	return req.DisableCodeInterpreter ||
+		len(req.Tools) > 0 ||
+		strings.Contains(req.Text, "You are a tool selection assistant.")
+}
+
 func chatPayload(req Request, requestID string, firstTurn bool) string {
 	_ = firstTurn
 	locale := req.Locale
@@ -1349,7 +1355,8 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 	if deviceOS == "" {
 		deviceOS = "Windows"
 	}
-	text := toolProtocolPrompt(req.Text, req.Tools, req.ToolChoice, len(clientPlugins(req.Tools, req.MCPServerURL, req.DisableWebSearch)) > 0)
+	hasNativeToolPlugins := req.MCPServerURL != ""
+	text := toolProtocolPrompt(req.Text, req.Tools, req.ToolChoice, hasNativeToolPlugins)
 	federatedConns := req.ConnectedFederatedIDs
 	if len(federatedConns) == 0 {
 		federatedConns = []string{"dummyId"}
@@ -1435,21 +1442,32 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 		}
 		break
 	}
+	disableCI := shouldDisableCodeInterpreter(req)
 	optionsSets := []any{
 		"search_result_progress_messages_with_search_queries",
 		"update_textdoc_response_after_streaming",
 		"deepleo_networking_timeout_10minutes_canmore",
 		"cwc_flux_image",
-		"cwc_code_interpreter",
-		"cwc_code_interpreter_amsfix",
+	}
+	if !disableCI {
+		optionsSets = append(optionsSets,
+			"cwc_code_interpreter",
+			"cwc_code_interpreter_amsfix",
+		)
+	}
+	optionsSets = append(optionsSets,
 		"cwcfluxgptv",
 		"flux_v3_gptv_enable_upload_multi_image_in_turn_wo_ch",
 		"gptvnorm2048",
-		"cwc_code_interpreter_citation_fix",
-		"code_interpreter_interactive_charts",
-		"cwc_code_interpreter_interactive_charts_inline_image",
-		"code_interpreter_matplotlib_patching",
-		"cwc_fileupload_odb",
+	)
+	if !disableCI {
+		optionsSets = append(optionsSets,
+			"cwc_code_interpreter_citation_fix",
+			"code_interpreter_interactive_charts",
+			"cwc_code_interpreter_interactive_charts_inline_image",
+			"code_interpreter_matplotlib_patching",
+			"cwc_fileupload_odb",
+		)
 	}
 	if req.FeatureFlags.MemoryV2 {
 		optionsSets = append(optionsSets, "update_memory_plugin", "add_custom_instructions")
@@ -1463,8 +1481,14 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 		"flux_v3_references_entities",
 		"flux_v3_references_ci",
 		"add_filestore_filetype",
-		"cwc_code_interpreter_citation_sourceannotations",
-		"cdxcwc_code_interpreter_hallucinated_url_filter",
+	)
+	if !disableCI {
+		optionsSets = append(optionsSets,
+			"cwc_code_interpreter_citation_sourceannotations",
+			"cdxcwc_code_interpreter_hallucinated_url_filter",
+		)
+	}
+	optionsSets = append(optionsSets,
 		"flux_v3_image_gen_enable_dimensions",
 		"flux_v3_image_gen_enable_non_watermarked_storage",
 		"flux_v3_image_gen_enable_icon_dimensions",
@@ -1472,10 +1496,10 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 		"flux_v3_image_gen_enable_designer_dimensions_meta_prompting_in_system_prompts",
 		"flux_v3_image_gen_enable_story",
 		"rich_responses")
-	if req.FeatureFlags.DeepWork {
+	if !disableCI && req.FeatureFlags.DeepWork {
 		optionsSets = append(optionsSets, "enable_deep_work")
 	}
-	if req.FeatureFlags.ComputerUse {
+	if !disableCI && req.FeatureFlags.ComputerUse {
 		optionsSets = append(optionsSets, "enable_computer_use")
 	}
 	if req.FeatureFlags.RealtimeVoice {
@@ -1487,7 +1511,7 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 	if req.FeatureFlags.DesignerImageGen4o {
 		optionsSets = append(optionsSets, "enable_designer_image_gen_4o")
 	}
-	if req.FeatureFlags.CodeCanvas {
+	if !disableCI && req.FeatureFlags.CodeCanvas {
 		optionsSets = append(optionsSets, "feature.enableCodeCanvas")
 	}
 	if req.FeatureFlags.SydneyReconnect {
