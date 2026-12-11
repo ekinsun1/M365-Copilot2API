@@ -97,6 +97,10 @@ func (s *Server) markAccountResult(accountID string, err error) {
 		return
 	}
 	if err != nil {
+		if errors.Is(err, errRouterProseAbort) {
+			s.accountPool.MarkSuccess(accountID)
+			return
+		}
 		s.accountPool.MarkFailure(accountID, err, s.getRateLimitCooldown())
 		return
 	}
@@ -2203,11 +2207,30 @@ func buildRouterRequest(text, tone string, body oaiReq, cfg runtimeSettings, loc
 	}
 }
 
-func (s *Server) runRouterWithFailover(ctx context.Context, r *http.Request, acc *auth.AccountToken, req chathub.Request, allowFailover bool) (chathub.Result, error) {
-	account := chathub.Account{AccessToken: acc.AccessToken, OID: acc.OID, TID: acc.TID}
-	res, err := s.chatWithAccount(ctx, acc.ID, account, req)
-	if res.ConversationID != "" {
-		s.dropTransientConversation(res.ConversationID)
+func (s *Server) runRouterWithFailover(ctx context.Context, r *http.Request, acc *auth.AccountToken, req chathub.Request, allowFailover bool, toolNames []string) (chathub.Result, error) {
+	runAttempt := func(attemptCtx context.Context, target auth.AccountToken) (chathub.Result, error) {
+		var streamed strings.Builder
+		res, err := s.chatWithAccountEvents(attemptCtx, target.ID, chathub.Account{AccessToken: target.AccessToken, OID: target.OID, TID: target.TID}, req, func(ev chathub.StreamEvent) error {
+			if ev.Kind == "text" && ev.Text != "" {
+				streamed.WriteString(ev.Text)
+				if shouldAbortRouterProse(streamed.String(), toolNames) {
+					return errRouterProseAbort
+				}
+			}
+			return nil
+		})
+		if res.ConversationID != "" {
+			s.dropTransientConversation(res.ConversationID)
+		}
+		if errors.Is(err, errRouterProseAbort) {
+			return chathub.Result{Text: streamed.String()}, errRouterProseAbort
+		}
+		return res, err
+	}
+
+	res, err := runAttempt(ctx, *acc)
+	if errors.Is(err, errRouterProseAbort) {
+		return res, errRouterProseAbort
 	}
 	if err == nil {
 		s.accountPool.MarkSuccess(acc.ID)
@@ -2224,10 +2247,11 @@ func (s *Server) runRouterWithFailover(ctx context.Context, r *http.Request, acc
 			}
 			tried[next.ID] = true
 			ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
-			res2, err2 := s.chatWithAccount(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, req)
+			res2, err2 := runAttempt(ctx2, next)
 			cancel2()
-			if res2.ConversationID != "" {
-				s.dropTransientConversation(res2.ConversationID)
+			if errors.Is(err2, errRouterProseAbort) {
+				*acc = next
+				return res2, errRouterProseAbort
 			}
 			if err2 == nil {
 				s.accountPool.MarkSuccess(next.ID)
@@ -2249,10 +2273,10 @@ func (s *Server) runRouterWithFailover(ctx context.Context, r *http.Request, acc
 			return chathub.Result{}, r.Context().Err()
 		}
 		ctx3, cancel3 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
-		res3, err3 := s.chatWithAccount(ctx3, acc.ID, chathub.Account{AccessToken: acc.AccessToken, OID: acc.OID, TID: acc.TID}, req)
+		res3, err3 := runAttempt(ctx3, *acc)
 		cancel3()
-		if res3.ConversationID != "" {
-			s.dropTransientConversation(res3.ConversationID)
+		if errors.Is(err3, errRouterProseAbort) {
+			return res3, errRouterProseAbort
 		}
 		if err3 == nil {
 			s.accountPool.MarkSuccess(acc.ID)
@@ -2377,7 +2401,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	normalizeLegacyTools(&body)
 	body.ConversationID = firstNonEmpty(body.ConversationID, body.ConversationIDC)
 	body.SessionID = firstNonEmpty(body.SessionID, body.SessionIDC)
-	log.Printf("[req-trace] id=%s stage=body_parsed messages=%d tools=%d choice=%s raw_bytes=%d", requestID, len(body.Messages), len(body.Tools), normalizedToolChoiceMode(body.ToolChoice), len(raw))
+	log.Printf("[req-trace] id=%s stage=body_parsed stream=%t messages=%d tools=%d choice=%s raw_bytes=%d", requestID, body.Stream, len(body.Messages), len(body.Tools), normalizedToolChoiceMode(body.ToolChoice), len(raw))
 	if err := validateToolConversation(body.Messages); err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "tool_protocol_error", err.Error())
 		return
@@ -2611,8 +2635,6 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		return valid, len(rejected)
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
-	defer cancel()
 	account := chathub.Account{AccessToken: acc.AccessToken, OID: acc.OID, TID: acc.TID}
 	localeInfo := parseLocaleFromHeaders(r)
 	makeFailoverAnswerReq := func(target auth.AccountToken) chathub.Request {
@@ -2630,6 +2652,47 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		req.FirstTokenTimeout = time.Duration(cfg.FirstTokenTimeoutSeconds) * time.Second
 		return req
 	}
+	var (
+		flusher http.Flusher
+		sw      *sseWriter
+	)
+	stopKeepalive := func() {}
+	if body.Stream {
+		var ok bool
+		flusher, ok = w.(http.Flusher)
+		if !ok {
+			writeOpenAIError(w, http.StatusInternalServerError, "server_error", "stream unsupported")
+			return
+		}
+		sw = newSSEWriter(w, flusher)
+		ticker := time.NewTicker(15 * time.Second)
+		keepaliveDone := make(chan struct{})
+		keepaliveExited := make(chan struct{})
+		var stopOnce sync.Once
+		stopKeepalive = func() {
+			stopOnce.Do(func() {
+				ticker.Stop()
+				close(keepaliveDone)
+				<-keepaliveExited
+			})
+		}
+		defer stopKeepalive()
+		go func() {
+			defer close(keepaliveExited)
+			for {
+				select {
+				case <-keepaliveDone:
+					return
+				case <-r.Context().Done():
+					return
+				case <-ticker.C:
+					if err := sw.raw(": keepalive\n\n"); err != nil {
+						return
+					}
+				}
+			}
+		}()
+	}
 	allowRouterFailover := !explicitAccount
 	syncRouterAccount := func(prevID string) {
 		account = chathub.Account{AccessToken: acc.AccessToken, OID: acc.OID, TID: acc.TID}
@@ -2642,71 +2705,99 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			body.Attachments = fullAttachments
 		}
 	}
+	toolNames := extractToolNames(toolMaps)
 	// Unified validated tool router for both streaming and non-streaming turns.
 	// Only fall through to text answering when the router explicitly selects no
 	// tool (or non-required unparsed output falls back to answer+fence capture).
 	if planningMode == "router" && len(toolMaps) > 0 && fmt.Sprint(body.ToolChoice) != "none" {
+		routerCtx, routerCancel := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 		routePrompt := modelToolRouterPrompt(answerPrompt+"\n"+ledger.RouterContext(), toolMaps, body.ToolChoice)
 		log.Printf("[req-trace] id=%s stage=router_start prompt_len=%d", requestID, len(routePrompt))
 		routeReq := buildRouterRequest(routePrompt, tone, body, toolCfg, localeInfo)
 		prevAccID := acc.ID
-		routeRes, routeErr := s.runRouterWithFailover(ctx, r, &acc, routeReq, allowRouterFailover)
+		routeRes, routeErr := s.runRouterWithFailover(routerCtx, r, &acc, routeReq, allowRouterFailover, toolNames)
 		syncRouterAccount(prevAccID)
 		log.Printf("[req-trace] id=%s stage=router_return elapsed_ms=%d err=%t", requestID, time.Since(startedAt).Milliseconds(), routeErr != nil)
-		if routeErr != nil {
+		var calls []detectedToolCall
+		var parsed bool
+		if errors.Is(routeErr, errRouterProseAbort) {
+			log.Printf("[tool-router] id=%s aborted prose early bytes=%d elapsed_ms=%d; falling through", requestID, len(routeRes.Text), time.Since(startedAt).Milliseconds())
+		} else if routeErr != nil {
+			routerCancel()
+			stopKeepalive()
 			log.Printf("[tool-router] failed account=%s err=%v", acc.ID, routeErr)
 			msg := upstreamError(routeErr)
-			if IsRateLimited(routeErr) {
-				msg = "upstream is rate limiting; try again shortly"
-			}
-			writeOpenAIError(w, http.StatusBadGateway, "tool_router_error", msg)
-			return
-		}
-		calls, parsed := parseModelToolDecision(routeRes.Text, toolMaps, body.ToolChoice)
-		calls = filterCompletedCalls(calls, activeLedger)
-		calls, _ = validateCalls("router", calls)
-		if !parsed {
-			repairPrompt := `Repair this tool routing output into JSON only with shape {"calls":[{"name":"function_name","arguments":{}}]}. Do not invent calls; use {"calls":[]} if no tool is needed. OUTPUT:
-` + compactToolResult(routeRes.Text, 6000)
-			repairReq := buildRouterRequest(repairPrompt, tone, body, toolCfg, localeInfo)
-			prevAccID = acc.ID
-			repairRes, repairErr := s.runRouterWithFailover(ctx, r, &acc, repairReq, allowRouterFailover)
-			syncRouterAccount(prevAccID)
-			if repairErr == nil {
-				calls, parsed = parseModelToolDecision(repairRes.Text, toolMaps, body.ToolChoice)
-				calls = filterCompletedCalls(calls, activeLedger)
-				calls, _ = validateCalls("router", calls)
-				if len(calls) > 0 {
-					routeRes = repairRes
+			status := http.StatusBadGateway
+			if errors.Is(routeErr, chathub.ErrDailyChatLimit) || IsRateLimited(routeErr) {
+				status = upstreamStatus(routeErr)
+				if errors.Is(routeErr, chathub.ErrDailyChatLimit) {
+					msg = "all accounts reached daily chat limit; try again later"
+				} else {
+					msg = "upstream is rate limiting; try again shortly"
 				}
 			}
-		}
-		if parsed && len(calls) > 0 {
-			scope := fmt.Sprintf("%d:%v", len(body.Messages), completedCallIDs(ledger))
-			for i := range calls {
-				calls[i].ID = scopedCallID(calls[i].Name, string(calls[i].Arguments), i, scope)
+			if sw != nil && sw.isCommitted() {
+				_ = sw.raw("data: " + mustJSON(map[string]any{"error": map[string]any{"message": sanitizePublicInternalText(msg), "type": "tool_router_error", "code": streamErrorCode(routeErr)}}) + "\n\n")
+				_ = sw.raw("data: [DONE]\n\n")
+				return
 			}
-			calls = limitToolCalls(calls, adaptiveToolCallLimit(calls, configuredToolCallLimit(s.settings)))
-			if body.ParallelToolCalls != nil && !*body.ParallelToolCalls && len(calls) > 1 {
-				calls = calls[:1]
-			}
-			_ = writeToolResponse(w, "chatcmpl-"+uuid.NewString(), firstNonEmpty(body.Model, "m365-copilot"), body.Stream, body.shouldSendStreamUsage(), calls, routeRes)
+			writeOpenAIError(w, status, "tool_router_error", sanitizePublicInternalText(msg))
 			return
+		} else {
+			calls, parsed = parseModelToolDecision(routeRes.Text, toolMaps, body.ToolChoice)
+			calls = filterCompletedCalls(calls, activeLedger)
+			calls, _ = validateCalls("router", calls)
+			if !parsed {
+				repairPrompt := `Repair this tool routing output into JSON only with shape {"calls":[{"name":"function_name","arguments":{}}]}. Do not invent calls; use {"calls":[]} if no tool is needed. OUTPUT:
+` + compactToolResult(routeRes.Text, 6000)
+				repairReq := buildRouterRequest(repairPrompt, tone, body, toolCfg, localeInfo)
+				prevAccID = acc.ID
+				repairRes, repairErr := s.runRouterWithFailover(routerCtx, r, &acc, repairReq, allowRouterFailover, nil)
+				syncRouterAccount(prevAccID)
+				if repairErr == nil {
+					calls, parsed = parseModelToolDecision(repairRes.Text, toolMaps, body.ToolChoice)
+					calls = filterCompletedCalls(calls, activeLedger)
+					calls, _ = validateCalls("router", calls)
+					if len(calls) > 0 {
+						routeRes = repairRes
+					}
+				}
+			}
+			if parsed && len(calls) > 0 {
+				routerCancel()
+				stopKeepalive()
+				scope := fmt.Sprintf("%d:%v", len(body.Messages), completedCallIDs(ledger))
+				for i := range calls {
+					calls[i].ID = scopedCallID(calls[i].Name, string(calls[i].Arguments), i, scope)
+				}
+				calls = limitToolCalls(calls, adaptiveToolCallLimit(calls, configuredToolCallLimit(s.settings)))
+				if body.ParallelToolCalls != nil && !*body.ParallelToolCalls && len(calls) > 1 {
+					calls = calls[:1]
+				}
+				if body.Stream {
+					_ = writeToolResponseSSE(sw, "chatcmpl-"+uuid.NewString(), firstNonEmpty(body.Model, "m365-copilot"), body.shouldSendStreamUsage(), calls, routeRes)
+				} else {
+					_ = writeToolResponse(w, "chatcmpl-"+uuid.NewString(), firstNonEmpty(body.Model, "m365-copilot"), false, body.shouldSendStreamUsage(), calls, routeRes)
+				}
+				return
+			}
 		}
 		if fmt.Sprint(body.ToolChoice) == "required" {
 			defs, _ := json.Marshal(toolMaps)
 			retryText := `Select at least one required next tool call from FUNCTION_DEFINITIONS. Validate every argument against its schema. Return JSON only as {"calls":[{"name":"function_name","arguments":{}}]}.
 APPLICATION_REQUEST_AND_EVIDENCE:
-` + prompt + "\n" + ledger.RouterContext() + "\nFUNCTION_DEFINITIONS:\n" + string(defs)
+` + stripContinuationTail(prompt) + "\n" + ledger.RouterContext() + "\nFUNCTION_DEFINITIONS:\n" + string(defs)
 			retryReq := buildRouterRequest(retryText, tone, body, toolCfg, localeInfo)
 			prevAccID = acc.ID
-			retryRes, retryErr := s.runRouterWithFailover(ctx, r, &acc, retryReq, allowRouterFailover)
+			retryRes, retryErr := s.runRouterWithFailover(routerCtx, r, &acc, retryReq, allowRouterFailover, toolNames)
 			syncRouterAccount(prevAccID)
 			if retryErr == nil {
 				calls, parsed = parseModelToolDecision(retryRes.Text, toolMaps, body.ToolChoice)
 				calls = filterCompletedCalls(calls, activeLedger)
 				calls, _ = validateCalls("router", calls)
 				if parsed && len(calls) > 0 {
+					routerCancel()
+					stopKeepalive()
 					scope := fmt.Sprintf("%d:%v:required-retry", len(body.Messages), completedCallIDs(ledger))
 					for i := range calls {
 						calls[i].ID = scopedCallID(calls[i].Name, string(calls[i].Arguments), i, scope)
@@ -2715,14 +2806,29 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					if body.ParallelToolCalls != nil && !*body.ParallelToolCalls && len(calls) > 1 {
 						calls = calls[:1]
 					}
-					_ = writeToolResponse(w, "chatcmpl-"+uuid.NewString(), firstNonEmpty(body.Model, "m365-copilot"), body.Stream, body.shouldSendStreamUsage(), calls, retryRes)
+					if body.Stream {
+						_ = writeToolResponseSSE(sw, "chatcmpl-"+uuid.NewString(), firstNonEmpty(body.Model, "m365-copilot"), body.shouldSendStreamUsage(), calls, retryRes)
+					} else {
+						_ = writeToolResponse(w, "chatcmpl-"+uuid.NewString(), firstNonEmpty(body.Model, "m365-copilot"), false, body.shouldSendStreamUsage(), calls, retryRes)
+					}
 					return
 				}
 			}
-			writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "model did not select a required tool after constrained retry")
+			routerCancel()
+			stopKeepalive()
+			msg := "model did not select a required tool after constrained retry"
+			if sw != nil && sw.isCommitted() {
+				_ = sw.raw("data: " + mustJSON(map[string]any{"error": map[string]any{"message": msg, "type": "upstream_error", "code": "upstream_error"}}) + "\n\n")
+				_ = sw.raw("data: [DONE]\n\n")
+				return
+			}
+			writeOpenAIError(w, http.StatusBadGateway, "upstream_error", msg)
 			return
 		}
+		routerCancel()
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
+	defer cancel()
 	if body.Stream {
 		answerReq := buildAnswerRequest(answerPrompt, tone, body, ledger, planningMode, mcpServerURL, s.settings.get(), s.featureFlags(), localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
 		answerReq.DisableWebSearch = disableWebSearch
@@ -2731,32 +2837,6 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		log.Printf("[req-trace] id=%s stage=answer_start prompt_len=%d native_tools=%d mcp=%s", requestID, len(answerPrompt), len(answerReq.Tools), mcpServerURL)
 		id := "chatcmpl-" + uuid.NewString()
 		model := firstNonEmpty(body.Model, "m365-copilot")
-		flusher, ok := w.(http.Flusher)
-		if !ok {
-			writeOpenAIError(w, http.StatusInternalServerError, "server_error", "stream unsupported")
-			return
-		}
-		sw := newSSEWriter(w, flusher)
-		ticker := time.NewTicker(15 * time.Second)
-		defer ticker.Stop()
-		keepaliveDone := make(chan struct{})
-		defer close(keepaliveDone)
-		go func() {
-			for {
-				select {
-				case <-keepaliveDone:
-					return
-				case <-r.Context().Done():
-					return
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-					if sw.isCommitted() {
-						_ = sw.raw(": keepalive\n\n")
-					}
-				}
-			}
-		}()
 		var text strings.Builder
 		var pending strings.Builder
 		var streamedTools []detectedToolCall
@@ -2877,12 +2957,13 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			if !succeeded && isThrottledForFailover(err) {
 				if _, ok := s.nextHealthyExcluding(tried); !ok {
 					s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
+					stopKeepalive()
 					if !sw.isCommitted() {
 						s.writeFailoverExhausted(w, attempted)
 						return
 					}
-					_ = sseRaw(r.Context(), w, flusher, "data: "+mustJSON(map[string]any{"error": map[string]any{"message": "所有可用账号均已触发限流或当日聊天上限，已进入冷却，请稍后重试", "type": "rate_limit_error", "code": "rate_limit_exhausted"}, "total_accounts": len(s.tokens.List()), "throttled_accounts": func() int { _, t, _, _ := s.failoverStats(attempted); return t }(), "healthy_accounts": func() int { _, _, h, _ := s.failoverStats(attempted); return h }(), "attempted_accounts": len(attempted), "failover_status": "exhausted"})+"\n\n")
-					_ = sseRaw(r.Context(), w, flusher, "data: [DONE]\n\n")
+					_ = sw.raw("data: " + mustJSON(map[string]any{"error": map[string]any{"message": "所有可用账号均已触发限流或当日聊天上限，已进入冷却，请稍后重试", "type": "rate_limit_error", "code": "rate_limit_exhausted"}, "total_accounts": len(s.tokens.List()), "throttled_accounts": func() int { _, t, _, _ := s.failoverStats(attempted); return t }(), "healthy_accounts": func() int { _, _, h, _ := s.failoverStats(attempted); return h }(), "attempted_accounts": len(attempted), "failover_status": "exhausted"}}) + "\n\n")
+					_ = sw.raw("data: [DONE]\n\n")
 					return
 				}
 			}
@@ -2965,12 +3046,13 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			// Nothing has been written yet, so the failure can still be reported
 			// with a real HTTP status. Returning 200 with an empty body here
 			// makes clients treat a failed turn as a successful empty answer.
+			stopKeepalive()
 			if !sw.isCommitted() {
 				writeOpenAIError(w, upstreamStatus(err), streamErrorCode(err), msg)
 				return
 			}
-			_ = sseRaw(r.Context(), w, flusher, sseUpstreamError(r, flusher, err))
-			_ = sseRaw(r.Context(), w, flusher, "data: [DONE]\n\n")
+			_ = sw.raw(sseUpstreamError(r, flusher, err))
+			_ = sw.raw("data: [DONE]\n\n")
 			return
 		}
 		s.accountPool.MarkSuccess(acc.ID)
@@ -2978,8 +3060,9 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		if isContentPolicyBlock(res.Text) {
 			log.Printf("[content-policy] M365 blocked the request (streaming), sending error")
 			s.accountPool.MarkFailure(acc.ID, chathub.ErrOffensiveContent, s.getRateLimitCooldown())
-			_ = sseRaw(r.Context(), w, flusher, "data: "+mustJSON(map[string]any{"error": map[string]any{"message": "M365 content policy blocked this request; try again or switch account", "code": "upstream_content_blocked"}})+"\n\n")
-			_ = sseRaw(r.Context(), w, flusher, "data: [DONE]\n\n")
+			stopKeepalive()
+			_ = sw.raw("data: " + mustJSON(map[string]any{"error": map[string]any{"message": "M365 content policy blocked this request; try again or switch account", "code": "upstream_content_blocked"}}) + "\n\n")
+			_ = sw.raw("data: [DONE]\n\n")
 			return
 		}
 		if isImageLimitNotice(res.Text) {
@@ -3004,7 +3087,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			repairPrompt := modelToolRouterPrompt(prompt+"\n"+ledger.RouterContext(), toolMaps, "required") +
 				"\nREPAIR RULE: The previous upstream event selected an undeclared tool. Select one declared tool that performs the intended operation. Never return unknown_tool."
 			repairReq := buildRouterRequest(repairPrompt, tone, body, toolCfg, localeInfo)
-			repairRes, repairErr := s.runRouterWithFailover(ctx, r, &acc, repairReq, allowRouterFailover)
+			repairRes, repairErr := s.runRouterWithFailover(ctx, r, &acc, repairReq, allowRouterFailover, toolNames)
 			if repairErr == nil {
 				repaired, parsed := parseModelToolDecision(repairRes.Text, toolMaps, body.ToolChoice)
 				if parsed {
@@ -3016,8 +3099,9 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			}
 			if len(calls) == 0 {
 				log.Printf("[tool-validation] id=%s stage=stream-repair failed", requestID)
-				_ = sseRaw(r.Context(), w, flusher, "data: "+mustJSON(map[string]any{"error": map[string]any{"message": "upstream selected an undeclared tool and repair failed", "code": "invalid_tool_call"}})+"\n\n")
-				_ = sseRaw(r.Context(), w, flusher, "data: [DONE]\n\n")
+				stopKeepalive()
+				_ = sw.raw("data: " + mustJSON(map[string]any{"error": map[string]any{"message": "upstream selected an undeclared tool and repair failed", "code": "invalid_tool_call"}}) + "\n\n")
+				_ = sw.raw("data: [DONE]\n\n")
 				return
 			}
 		}
@@ -3033,7 +3117,8 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			if body.ParallelToolCalls != nil && !*body.ParallelToolCalls && len(calls) > 1 {
 				calls = calls[:1]
 			}
-			_ = writeToolResponse(w, id, model, true, body.shouldSendStreamUsage(), calls, toolResult)
+			stopKeepalive()
+			_ = writeToolResponseSSE(sw, id, model, body.shouldSendStreamUsage(), calls, toolResult)
 			if body.User != "" && res.ConversationID != "" {
 				s.userSessions.Put(tenantFromRequest(r), body.User, res.ConversationID, res.SessionID, acc.ID)
 			}
@@ -3056,6 +3141,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			log.Printf("[req-trace] id=%s stage=stream_write_reasoning err=%v", requestID, err)
 			return
 		}
+		stopKeepalive()
 		finishChunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}}
 		if res.Throttling != nil {
 			finishChunk["x_m365_throttling"] = res.Throttling

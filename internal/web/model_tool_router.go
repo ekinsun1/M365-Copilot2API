@@ -2,14 +2,121 @@ package web
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
 )
 
+var errRouterProseAbort = errors.New("router emitted prose without tool decision")
+
+const (
+	routerProseAbortBytes   = 1200
+	routerNoToolRambleBytes = 300
+)
+
+func stripContinuationTail(prompt string) string {
+	idx := strings.LastIndex(prompt, "\n[continuation]\n")
+	if idx < 0 {
+		if strings.HasPrefix(prompt, "[continuation]\n") {
+			idx = 0
+		} else {
+			return prompt
+		}
+	}
+	after := prompt[idx:]
+	if strings.Contains(after, "\n[user]\n") || strings.Contains(after, "\n[tool result id=") {
+		return prompt
+	}
+	head := strings.TrimSpace(prompt[:idx])
+	for _, marker := range []string{
+		"\nA completed call is already answered:",
+		"\nEVIDENCE_LEDGER:",
+	} {
+		if m := strings.Index(after, marker); m >= 0 {
+			tail := strings.TrimLeft(after[m:], "\n")
+			if head == "" {
+				return tail
+			}
+			return head + "\n" + tail
+		}
+	}
+	return head
+}
+
+func extractToolNames(tools []map[string]any) []string {
+	names := make([]string, 0, len(tools))
+	for _, t := range tools {
+		fn, _ := t["function"].(map[string]any)
+		if name, _ := fn["name"].(string); strings.TrimSpace(name) != "" {
+			names = append(names, strings.TrimSpace(name))
+		}
+	}
+	return names
+}
+
+func containsToolCodeFence(s string, toolNames []string) bool {
+	inFence := false
+	rest := s
+	for {
+		idx := strings.Index(rest, "```")
+		if idx < 0 {
+			return false
+		}
+		rest = rest[idx+3:]
+		if inFence {
+			if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+				rest = rest[nl+1:]
+			} else {
+				return false
+			}
+			inFence = false
+			continue
+		}
+		nl := strings.IndexByte(rest, '\n')
+		info := rest
+		afterLine := ""
+		if nl >= 0 {
+			info = rest[:nl]
+			afterLine = rest[nl+1:]
+		}
+		lang := strings.ToLower(strings.TrimSpace(info))
+		if lang == "json" || lang == "tool_call" || lang == "tool" {
+			return true
+		}
+		for _, name := range toolNames {
+			if strings.EqualFold(lang, name) {
+				return true
+			}
+		}
+		if lang == "" && strings.HasPrefix(strings.TrimSpace(afterLine), "{") {
+			return true
+		}
+		if nl < 0 {
+			return false
+		}
+		inFence = true
+		rest = afterLine
+	}
+}
+
+func shouldAbortRouterProse(streamed string, toolNames []string) bool {
+	hasCall := callToolMarkerRe.MatchString(streamed) ||
+		strings.Contains(streamed, `"calls"`) ||
+		containsToolCodeFence(streamed, toolNames)
+	if hasCall {
+		return false
+	}
+	if strings.Contains(strings.ToUpper(streamed), "NO_TOOL_NEEDED") {
+		return len(streamed) >= routerNoToolRambleBytes
+	}
+	return len(streamed) >= routerProseAbortBytes
+}
+
 func modelToolRouterPrompt(prompt string, tools []map[string]any, choice any) string {
 	defs, _ := json.Marshal(tools)
 	mode := normalizedToolChoiceMode(choice)
+	routerInput := stripContinuationTail(prompt)
 	rules := `- If one or more tools are needed, emit one line per call: CALL_TOOL: tool_name({"arg1":"value1"})
 - If no tool is needed, respond with: NO_TOOL_NEEDED
 - Only use tools from the available list above
@@ -21,7 +128,7 @@ func modelToolRouterPrompt(prompt string, tools []map[string]any, choice any) st
 - Output ONLY CALL_TOOL: ... line(s) or NO_TOOL_NEEDED with no extra commentary`
 	// Multi-turn: completed tool evidence (tool[...], tool_calls:) was already
 	// acted upon, so re-invoking those tools would duplicate work.
-	if strings.Contains(prompt, "tool_calls:") || strings.Contains(prompt, "tool[call_") {
+	if strings.Contains(routerInput, "tool_calls:") || strings.Contains(routerInput, "tool[call_") {
 		rules += `
 - Completed evidence must not be repeated: tool_calls/tool[call_x] rows are prior results already delivered to the user, never re-invoke them
 - Only start a new tool call when fresh unfinished work remains on the current request`
@@ -36,7 +143,12 @@ Rules:
 %s
 
 User request and evidence:
-%s`, defs, mode, rules, prompt)
+%s
+
+[ROUTER OUTPUT ONLY — DO NOT WRITE THE FINAL ANSWER]
+- Output ONLY ` + "`CALL_TOOL: tool_name({\"arg\":\"value\"})`" + ` line(s) if another tool call is needed right now.
+- Output ONLY ` + "`NO_TOOL_NEEDED`" + ` if no more tools are needed and you are ready to answer the user directly.
+- NEVER write the user-facing answer, report, or explanation here; a separate answering step will generate the full reply after ` + "`NO_TOOL_NEEDED`" + `.`, defs, mode, rules, routerInput)
 }
 
 var callToolMarkerRe = regexp.MustCompile(`(?i)call_tool\s*:`)

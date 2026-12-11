@@ -153,13 +153,58 @@ func normalizeFailure(s string) string {
 	}
 	return s
 }
+
+const (
+	maxRouterCompletedEntries = 24
+	maxRouterArgBytes         = 300
+	maxRouterResultBytes      = 240
+)
+
 func (l agentLedger) RouterContext() string {
 	type compact struct {
-		Completed    []toolEvidence `json:"completed"`
-		Pending      []toolEvidence `json:"pending"`
-		RepeatedCall bool           `json:"repeated_call"`
+		Completed               []toolEvidence `json:"completed"`
+		Pending                 []toolEvidence `json:"pending"`
+		RepeatedCall            bool           `json:"repeated_call"`
+		OmittedEarlierCompleted int            `json:"omitted_earlier_completed,omitempty"`
 	}
-	b, _ := json.Marshal(compact{l.Completed, l.Pending, l.RepeatedCall})
+	srcCompleted := l.Completed
+	omitted := 0
+	if len(srcCompleted) > maxRouterCompletedEntries {
+		omitted = len(srcCompleted) - maxRouterCompletedEntries
+		srcCompleted = srcCompleted[omitted:]
+	}
+	var completed []toolEvidence
+	if len(srcCompleted) > 0 {
+		completed = make([]toolEvidence, 0, len(srcCompleted))
+		for _, e := range srcCompleted {
+			completed = append(completed, toolEvidence{
+				ID:        e.ID,
+				Name:      e.Name,
+				Arguments: compactToolResult(e.Arguments, maxRouterArgBytes),
+				Result:    compactToolResult(e.Result, maxRouterResultBytes),
+				Failed:    e.Failed,
+			})
+		}
+	}
+	var pending []toolEvidence
+	if len(l.Pending) > 0 {
+		pending = make([]toolEvidence, 0, len(l.Pending))
+		for _, e := range l.Pending {
+			pending = append(pending, toolEvidence{
+				ID:        e.ID,
+				Name:      e.Name,
+				Arguments: compactToolResult(e.Arguments, maxRouterArgBytes),
+				Result:    compactToolResult(e.Result, maxRouterResultBytes),
+				Failed:    e.Failed,
+			})
+		}
+	}
+	b, _ := json.Marshal(compact{
+		Completed:               completed,
+		Pending:                 pending,
+		RepeatedCall:            l.RepeatedCall,
+		OmittedEarlierCompleted: omitted,
+	})
 	hint := "A completed call is already answered: reuse its result instead of calling it again with the same arguments, unless the user asks for fresh or different data. A new user message that needs a fresh lookup always warrants a new call."
 	if l.RepeatedFailure {
 		hint += " The same call failed repeatedly; change strategy instead of retrying unchanged."

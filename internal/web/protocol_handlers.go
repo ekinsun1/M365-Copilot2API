@@ -157,6 +157,10 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 		line := scanner.Text()
+		if strings.HasPrefix(line, ": keepalive") {
+			_ = sseRaw(r.Context(), w, flusher, ": keepalive\n\n")
+			continue
+		}
 		if !strings.HasPrefix(line, "data: ") || line == "data: [DONE]" {
 			continue
 		}
