@@ -21,6 +21,17 @@ func declaredShell(allowed map[string]bool) string {
 	return ""
 }
 
+func isCommentOnlyShellBody(body string) bool {
+	for _, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "//") {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func fencedToolCalls(text string, tools []map[string]any, choice any) []detectedToolCall {
 	allowed := allowedToolNames(tools)
 	shell := declaredShell(allowed)
@@ -28,10 +39,32 @@ func fencedToolCalls(text string, tools []map[string]any, choice any) []detected
 	for _, m := range fencedToolCall.FindAllStringSubmatch(text, -1) {
 		name := m[1]
 		args := strings.TrimSpace(m[2])
+		if args == "" {
+			continue
+		}
 		var v any
 		_ = json.Unmarshal([]byte(args), &v)
+		// Support generic ```tool_call\n{"name":"...","arguments":{...}}\n``` blocks.
+		if strings.EqualFold(name, "tool_call") {
+			if obj, ok := v.(map[string]any); ok {
+				if n, _ := obj["name"].(string); allowed[n] && toolChoiceAllows(choice, n) {
+					rawArgs, exists := obj["arguments"]
+					if !exists {
+						rawArgs = obj["input"]
+					}
+					if rawArgs == nil {
+						rawArgs = map[string]any{}
+					}
+					if argMap, ok := rawArgs.(map[string]any); ok {
+						b, _ := json.Marshal(argMap)
+						out = append(out, detectedToolCall{ID: callID(n, string(b), len(out)), Type: toolType(n, tools), Name: n, Arguments: b})
+					}
+				}
+			}
+			continue
+		}
 		// Auto-convert bash/shell code blocks to tool calls, but only when
-		// the client declared the tool.
+		// the client declared the tool and the body has real executable content.
 		if name == "bash" || name == "sh" || name == "shell" || name == "powershell" || name == "cmd" {
 			converted := name
 			if !allowed[name] {
@@ -40,14 +73,22 @@ func fencedToolCalls(text string, tools []map[string]any, choice any) []detected
 				}
 				converted = shell
 			}
-			if m, ok := v.(map[string]any); ok {
-				if cmd, hasCmd := m["command"]; hasCmd && cmd != "" {
-					cmdBytes, _ := json.Marshal(map[string]any{"command": cmd, "timeout": m["timeout"], "workdir": m["workdir"]})
+			if !toolChoiceAllows(choice, converted) {
+				continue
+			}
+			if obj, ok := v.(map[string]any); ok {
+				if cmd, hasCmd := obj["command"]; hasCmd && cmd != "" {
+					cmdBytes, _ := json.Marshal(map[string]any{"command": cmd, "timeout": obj["timeout"], "workdir": obj["workdir"]})
+					out = append(out, detectedToolCall{ID: callID(converted, string(cmdBytes), len(out)), Type: "function", Name: converted, Arguments: cmdBytes})
+					continue
+				}
+				if inputVal, hasInput := obj["input"]; hasInput && inputVal != "" {
+					cmdBytes, _ := json.Marshal(map[string]any{"command": inputVal})
 					out = append(out, detectedToolCall{ID: callID(converted, string(cmdBytes), len(out)), Type: "function", Name: converted, Arguments: cmdBytes})
 					continue
 				}
 			}
-			if v == nil {
+			if v == nil && !isCommentOnlyShellBody(args) {
 				cmdBytes, _ := json.Marshal(map[string]any{"command": args})
 				out = append(out, detectedToolCall{ID: callID(converted, string(cmdBytes), len(out)), Type: "function", Name: converted, Arguments: cmdBytes})
 				continue
@@ -57,14 +98,15 @@ func fencedToolCalls(text string, tools []map[string]any, choice any) []detected
 		if !allowed[name] || !toolChoiceAllows(choice, name) {
 			continue
 		}
-		if v == nil {
+		obj, ok := v.(map[string]any)
+		if !ok || obj == nil {
 			continue
 		}
-		b, _ := json.Marshal(v)
+		b, _ := json.Marshal(obj)
 		out = append(out, detectedToolCall{ID: callID(name, string(b), len(out)), Type: toolType(name, tools), Name: name, Arguments: b})
 	}
 	// Also check for plain JSON objects with a "command" field (not in fenced blocks)
-	if len(out) == 0 && shell != "" {
+	if len(out) == 0 && shell != "" && toolChoiceAllows(choice, shell) {
 		for i := 0; i < len(text); i++ {
 			if text[i] != '{' {
 				continue

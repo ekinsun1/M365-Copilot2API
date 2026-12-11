@@ -73,6 +73,7 @@ type runtimeSettings struct {
 	EnableDesignerImageGen4o          bool           `json:"enableDesignerImageGen4o"`
 	EnableCodeCanvas                  bool           `json:"enableCodeCanvas"`
 	EnableSydneyReconnect             bool           `json:"enableSydneyReconnect"`
+	DisableCodeInterpreter            bool           `json:"disableCodeInterpreter"`
 	AutoStart                         bool           `json:"autoStart"`
 }
 
@@ -113,6 +114,7 @@ func defaultRuntimeSettings() runtimeSettings {
 		EnableDesignerImageGen4o:          os.Getenv("M365_ENABLE_DESIGNER_IMAGE_GEN_4O") == "true",
 		EnableCodeCanvas:                  os.Getenv("M365_ENABLE_CODE_CANVAS") == "true",
 		EnableSydneyReconnect:             os.Getenv("M365_ENABLE_SYDNEY_RECONNECT") == "true",
+		DisableCodeInterpreter:            os.Getenv("M365_DISABLE_CODE_INTERPRETER") == "true",
 	}
 }
 func settingsPath() string {

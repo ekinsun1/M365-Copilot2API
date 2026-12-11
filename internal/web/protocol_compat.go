@@ -152,6 +152,10 @@ func (r responsesRequest) openAI() (oaiReq, error) {
 	for _, t := range r.Tools {
 		typ, _ := t["type"].(string)
 		name, _ := t["name"].(string)
+		if isBuiltinWebSearchToolType(typ) {
+			o.ForceWebSearch = true
+			continue
+		}
 		if hasCustomExec && !(typ == "custom" && name == "exec") {
 			continue
 		}
@@ -203,6 +207,7 @@ type anthropicMessage struct {
 	Content any    `json:"content"`
 }
 type anthropicTool struct {
+	Type        string         `json:"type,omitempty"`
 	Name        string         `json:"name"`
 	Description string         `json:"description,omitempty"`
 	InputSchema map[string]any `json:"input_schema"`
@@ -289,6 +294,10 @@ func (r anthropicRequest) openAI() (oaiReq, error) {
 		}
 	}
 	for _, t := range r.Tools {
+		if isBuiltinWebSearchToolType(t.Type) {
+			o.ForceWebSearch = true
+			continue
+		}
 		f := map[string]any{"name": t.Name, "description": t.Description, "parameters": t.InputSchema}
 		b, _ := json.Marshal(f)
 		o.Tools = append(o.Tools, chathub.Tool{Type: "function", Function: b})
@@ -306,4 +315,9 @@ func (r anthropicRequest) openAI() (oaiReq, error) {
 		}
 	}
 	return o, nil
+}
+
+func isBuiltinWebSearchToolType(typ string) bool {
+	t := strings.ToLower(strings.TrimSpace(typ))
+	return t == "web_search" || strings.HasPrefix(t, "web_search_preview") || strings.HasPrefix(t, "web_search_")
 }

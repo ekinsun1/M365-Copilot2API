@@ -20,10 +20,19 @@ func answerRequestTestBody() oaiReq {
 	}
 }
 
-func TestBuildAnswerRequestRouterOmitsNativePlugins(t *testing.T) {
+func TestBuildAnswerRequestRouterOmitsNativePluginsAndDisablesSandbox(t *testing.T) {
 	req := buildAnswerRequest("[user]\nhello", "magic", answerRequestTestBody(), agentLedger{}, "router", "", runtimeSettings{}, chathub.FeatureFlags{}, chathubLocale{}, false)
 	if len(req.Tools) != 0 || req.ToolChoice != nil {
 		t.Fatalf("router answer leaked native tools: tools=%d choice=%#v", len(req.Tools), req.ToolChoice)
+	}
+	if req.MCPServerURL != "" {
+		t.Fatalf("router answer leaked MCP URL: %q", req.MCPServerURL)
+	}
+	if !req.DisableCodeInterpreter {
+		t.Fatal("expected DisableCodeInterpreter=true when client declares tools")
+	}
+	if req.DisableWebSearch {
+		t.Fatal("expected DisableWebSearch=false so built-in BingWebSearch remains active")
 	}
 	if req.Text != "[user]\nhello" {
 		t.Fatalf("empty ledger changed answer prompt: %q", req.Text)
@@ -37,13 +46,14 @@ func TestBuildAnswerRequestNativeForwardsTools(t *testing.T) {
 	}
 }
 
-func TestBuildAnswerRequestAddsCompletedEvidence(t *testing.T) {
+func TestBuildAnswerRequestAddsCompletedRuleWithoutLeakingEvidenceLedger(t *testing.T) {
 	ledger := agentLedger{Completed: []toolEvidence{{ID: "call_1", Name: "read_file", Arguments: `{}`, Result: "ok"}}}
 	req := buildAnswerRequest("[user]\nsummarize", "magic", answerRequestTestBody(), ledger, "router", "", runtimeSettings{}, chathub.FeatureFlags{}, chathubLocale{}, false)
-	for _, want := range []string{"EVIDENCE_LEDGER:", "Report only actions supported by completed tool results"} {
-		if !strings.Contains(req.Text, want) {
-			t.Fatalf("answer prompt missing %q: %s", want, req.Text)
-		}
+	if strings.Contains(req.Text, "EVIDENCE_LEDGER:") {
+		t.Fatalf("evidence ledger must not be duplicated into answer prompt: %s", req.Text)
+	}
+	if !strings.Contains(req.Text, "FINAL ANSWER RULE:") || !strings.Contains(req.Text, "search the web directly") {
+		t.Fatalf("answer prompt missing expected final answer rule: %s", req.Text)
 	}
 }
 
