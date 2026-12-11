@@ -2962,7 +2962,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 						s.writeFailoverExhausted(w, attempted)
 						return
 					}
-					_ = sw.raw("data: " + mustJSON(map[string]any{"error": map[string]any{"message": "所有可用账号均已触发限流或当日聊天上限，已进入冷却，请稍后重试", "type": "rate_limit_error", "code": "rate_limit_exhausted"}, "total_accounts": len(s.tokens.List()), "throttled_accounts": func() int { _, t, _, _ := s.failoverStats(attempted); return t }(), "healthy_accounts": func() int { _, _, h, _ := s.failoverStats(attempted); return h }(), "attempted_accounts": len(attempted), "failover_status": "exhausted"}}) + "\n\n")
+					_ = sw.raw("data: " + mustJSON(map[string]any{"error": map[string]any{"message": "所有可用账号均已触发限流或当日聊天上限，已进入冷却，请稍后重试", "type": "rate_limit_error", "code": "rate_limit_exhausted"}, "total_accounts": len(s.tokens.List()), "throttled_accounts": func() int { _, t, _, _ := s.failoverStats(attempted); return t }(), "healthy_accounts": func() int { _, _, h, _ := s.failoverStats(attempted); return h }(), "attempted_accounts": len(attempted), "failover_status": "exhausted"}) + "\n\n")
 					_ = sw.raw("data: [DONE]\n\n")
 					return
 				}
