@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -141,4 +142,60 @@ func TestMarkAccountResultTreatsRouterProseAbortAsHealthy(t *testing.T) {
 	if !s.accountPool.Available("acc-1") {
 		t.Fatal("expected account to remain available after errRouterProseAbort")
 	}
+}
+
+func TestConvCacheDisabledWhenTTLZeroOrAfterResponse(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		t.Setenv("M365_CONV_CACHE", "")
+		t.Setenv("M365_SESSION_TTL_MINUTES", "")
+		t.Setenv("M365_CONTEXT_TTL_MINUTES", "")
+		t.Setenv("M365_CLEANUP_MODE", "")
+	}
+
+	disabledCases := []struct {
+		name string
+		key  string
+		val  string
+	}{
+		{name: "session_ttl_zero", key: "M365_SESSION_TTL_MINUTES", val: "0"},
+		{name: "context_ttl_zero", key: "M365_CONTEXT_TTL_MINUTES", val: "0"},
+		{name: "cleanup_after_response", key: "M365_CLEANUP_MODE", val: "after_response"},
+		{name: "conv_cache_false", key: "M365_CONV_CACHE", val: "false"},
+	}
+
+	for _, tc := range disabledCases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearEnv(t)
+			t.Setenv(tc.key, tc.val)
+			s := &Server{convCache: newConversationCache()}
+			if s.convCacheEnabled() {
+				t.Fatalf("expected convCacheEnabled()=false when %s=%s", tc.key, tc.val)
+			}
+			s.storeConvCache("acc1", "gpt-5.6-reasoning", chathub.Result{ConversationID: "conv1", SessionID: "sess1"}, "Gpt_5_6_Reasoning", []oaiMsg{{Role: "user", Content: "hi"}}, false)
+			if got := s.convCache.Lookup("acc1", "gpt-5.6-reasoning"); got != nil {
+				t.Fatalf("expected Lookup()=nil when disabled, got %+v", got)
+			}
+		})
+	}
+
+	t.Run("enabled_with_positive_ttl", func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv("M365_SESSION_TTL_MINUTES", "120")
+		t.Setenv("M365_CONTEXT_TTL_MINUTES", "120")
+		t.Setenv("M365_CLEANUP_MODE", "max_age")
+		t.Setenv("M365_SESSION_CACHE", filepath.Join(t.TempDir(), "sessions.json"))
+		s := &Server{
+			convCache:       newConversationCache(),
+			sessionResolver: openSessionResolver(),
+		}
+		if !s.convCacheEnabled() {
+			t.Fatal("expected convCacheEnabled()=true when positive TTL configured")
+		}
+		s.storeConvCache("acc1", "gpt-5.6-reasoning", chathub.Result{ConversationID: "conv1", SessionID: "sess1"}, "Gpt_5_6_Reasoning", []oaiMsg{{Role: "user", Content: "hi"}}, false)
+		got := s.convCache.Lookup("acc1", "gpt-5.6-reasoning")
+		if got == nil || got.ConversationID != "conv1" {
+			t.Fatalf("expected stored conversation conv1, got %+v", got)
+		}
+	})
 }

@@ -2576,7 +2576,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	// was provided by client, session key, user session, or session resolver.
 	convReused := false
 	convCacheModel := firstNonEmpty(body.Model, "m365-copilot")
-	if body.ConversationID == "" && len(body.Messages) > 1 &&
+	if s.convCacheEnabled() && body.ConversationID == "" && len(body.Messages) > 1 &&
 		(body.Metadata == nil || !body.Metadata.CopilotTempSession) {
 		sysHash := systemPromptHash(body.Messages)
 		if cached := s.convCache.Lookup(acc.ID, convCacheModel); cached != nil && cached.SystemPrompt == sysHash {
@@ -2864,6 +2864,13 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			return emitFilteredText(identityFilter.Push(part))
 		}
 		reasoningFilter := newPublicReasoningStreamFilter()
+		resetStreamBuffers := func() {
+			text.Reset()
+			pending.Reset()
+			streamedTools = nil
+			identityFilter = newPublicIdentityStreamFilter(model)
+			reasoningFilter = newPublicReasoningStreamFilter()
+		}
 		emitReasoning := func(part string) error {
 			if part == "" {
 				return nil
@@ -2906,7 +2913,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			return nil
 		}
 		res, err := s.chatWithAccountEvents(ctx, acc.ID, account, answerReq, onEvent)
-		if err != nil && text.Len() == 0 && len(streamedTools) == 0 && !explicitAccount && !explicitConversation && isThrottledForFailover(err) {
+		if err != nil && first && len(streamedTools) == 0 && !explicitAccount && !explicitConversation && isThrottledForFailover(err) {
 			tried := map[string]bool{acc.ID: true}
 			attempted := []string{acc.ID}
 			s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
@@ -2922,6 +2929,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				tried[next.ID] = true
 				attempted = append(attempted, next.ID)
 				failoverReq := makeFailoverAnswerReq(next)
+				resetStreamBuffers()
 				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 				res2, err2 := s.chatWithAccountEvents(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq, onEvent)
 				cancel2()
@@ -2967,7 +2975,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					return
 				}
 			}
-		} else if err != nil && text.Len() == 0 && len(streamedTools) == 0 && !convReused && body.AccountID == "" && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && IsAuthFailure(err) {
+		} else if err != nil && first && len(streamedTools) == 0 && !convReused && body.AccountID == "" && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && IsAuthFailure(err) {
 			originalErr := err
 			next, nerr := s.nextHealthyAccount(acc.ID)
 			if nerr == nil {
@@ -2976,6 +2984,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					failoverReq.ConversationID = ""
 					failoverReq.SessionID = ""
 				}
+				resetStreamBuffers()
 				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 				defer cancel2()
 				res2, err2 := s.chatWithAccountEvents(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq, onEvent)
@@ -3004,15 +3013,27 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		// All in-turn failover is done and the turn still has nothing on the
 		// wire. A WS_READ_TIMEOUT burst lasts seconds upstream, so one short
 		// pause plus a single retry turns most of those 502s into answers.
-		if err != nil && text.Len() == 0 && len(streamedTools) == 0 && !errors.Is(err, chathub.ErrDailyChatLimit) && isThrottledForFailover(err) {
+		if err != nil && first && len(streamedTools) == 0 && !errors.Is(err, chathub.ErrDailyChatLimit) && isThrottledForFailover(err) {
 			select {
 			case <-time.After(3 * time.Second):
 			case <-r.Context().Done():
 			}
-			retryReq := answerReq
-			if body.ConversationID == resolvedConversationID {
-				retryReq.ConversationID = ""
-				retryReq.SessionID = ""
+			resetStreamBuffers()
+			var retryReq chathub.Request
+			if convReused {
+				s.invalidateConvCache(acc.ID, convCacheModel)
+				convReused = false
+				body.ConversationID = ""
+				body.SessionID = ""
+				answerPrompt = prompt
+				body.Attachments = fullAttachments
+				retryReq = makeFailoverAnswerReq(acc)
+			} else {
+				retryReq = answerReq
+				if body.ConversationID == resolvedConversationID {
+					retryReq.ConversationID = ""
+					retryReq.SessionID = ""
+				}
 			}
 			log.Printf("[req-trace] id=%s stage=answer_retry_after_transport err=%v", requestID, err)
 			ctx3, cancel3 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
@@ -3020,6 +3041,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			cancel3()
 			if err3 == nil {
 				s.accountPool.MarkSuccess(acc.ID)
+				answerReq = retryReq
 				res = res3
 				err = nil
 			} else {
