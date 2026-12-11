@@ -101,14 +101,14 @@ func containsToolCodeFence(s string, toolNames []string) bool {
 }
 
 func shouldAbortRouterProse(streamed string, toolNames []string) bool {
-	hasCall := callToolMarkerRe.MatchString(streamed) ||
-		strings.Contains(streamed, `"calls"`) ||
-		containsToolCodeFence(streamed, toolNames)
-	if hasCall {
+	if callToolMarkerRe.MatchString(streamed) || strings.Contains(streamed, `"calls"`) {
 		return false
 	}
 	if strings.Contains(strings.ToUpper(streamed), "NO_TOOL_NEEDED") {
 		return len(streamed) >= routerNoToolRambleBytes
+	}
+	if containsToolCodeFence(streamed, toolNames) {
+		return false
 	}
 	return len(streamed) >= routerProseAbortBytes
 }
@@ -306,16 +306,18 @@ func parseModelToolDecision(text string, tools []map[string]any, choice any) ([]
 		}
 	}
 
-	// 3. Fenced ```tool_name {...}``` fallback in case the router model used fenced blocks.
+	// 3. Explicit NO_TOOL_NEEDED only when no explicit CALL_TOOL attempt was present.
+	// Check this before fenced fallback so NO_TOOL_NEEDED followed by an example
+	// ```bash snippet is never converted into a live shell tool call.
+	if !sawCallMarker && strings.Contains(strings.ToUpper(trimmed), "NO_TOOL_NEEDED") {
+		return nil, true
+	}
+
+	// 4. Fenced ```tool_name {...}``` fallback in case the router model used fenced blocks.
 	if fenced := fencedToolCalls(trimmed, tools, choice); len(fenced) > 0 {
 		if valid, _ := validateDetectedToolCalls(fenced, tools, choice); len(valid) > 0 {
 			return valid, true
 		}
-	}
-
-	// 4. Explicit NO_TOOL_NEEDED only when no failed CALL_TOOL attempt was present.
-	if !sawCallMarker && strings.Contains(strings.ToUpper(trimmed), "NO_TOOL_NEEDED") {
-		return nil, true
 	}
 	return nil, false
 }

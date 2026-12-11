@@ -77,7 +77,7 @@ func TestAgentLedgerRouterContextBoundsLargeHistory(t *testing.T) {
 }
 
 func TestShouldAbortRouterProse(t *testing.T) {
-	toolNames := []string{"write_file", "read_file"}
+	toolNames := []string{"write_file", "read_file", "bash"}
 	cases := []struct {
 		name string
 		text string
@@ -91,6 +91,7 @@ func TestShouldAbortRouterProse(t *testing.T) {
 		{name: "fenced_tool_call", text: "```write_file\n" + fmt.Sprintf(`{"content":%q}`, strings.Repeat("x", 3000)) + "\n```", want: false},
 		{name: "exact_no_tool", text: "NO_TOOL_NEEDED", want: false},
 		{name: "no_tool_plus_ramble", text: "NO_TOOL_NEEDED\n" + strings.Repeat(" explanation", 40), want: true},
+		{name: "no_tool_plus_bash_fence_ramble", text: "NO_TOOL_NEEDED\n" + strings.Repeat("说明文字", 30) + "\n```bash\nnpm run dev\n```\n", want: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -198,4 +199,49 @@ func TestConvCacheDisabledWhenTTLZeroOrAfterResponse(t *testing.T) {
 			t.Fatalf("expected stored conversation conv1, got %+v", got)
 		}
 	})
+}
+
+func TestAllowAnswerFenceToolCapture(t *testing.T) {
+	cases := []struct {
+		name         string
+		planningMode string
+		routerRan    bool
+		hasTools     bool
+		toolChoice   any
+		want         bool
+	}{
+		{name: "router_ran_blocks_answer_fences", planningMode: "router", routerRan: true, hasTools: true, toolChoice: "auto", want: false},
+		{name: "router_without_tools_disallowed", planningMode: "router", routerRan: false, hasTools: false, toolChoice: "auto", want: false},
+		{name: "router_choice_none_disallowed", planningMode: "router", routerRan: false, hasTools: true, toolChoice: "none", want: false},
+		{name: "native_with_tools_allowed", planningMode: "native", routerRan: false, hasTools: true, toolChoice: "auto", want: true},
+		{name: "native_choice_none_disallowed", planningMode: "native", routerRan: false, hasTools: true, toolChoice: "none", want: false},
+		{name: "native_without_tools_disallowed", planningMode: "native", routerRan: false, hasTools: false, toolChoice: "auto", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := allowAnswerFenceToolCapture(tc.planningMode, tc.routerRan, tc.hasTools, tc.toolChoice); got != tc.want {
+				t.Fatalf("allowAnswerFenceToolCapture(%q, %t, %t, %v) = %t, want %t", tc.planningMode, tc.routerRan, tc.hasTools, tc.toolChoice, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseModelToolDecisionNoToolNeededBeatsFencedBash(t *testing.T) {
+	tools := []map[string]any{{
+		"type": "function",
+		"function": map[string]any{
+			"name": "bash",
+			"parameters": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"command": map[string]any{"type": "string"}},
+				"required":   []any{"command"},
+			},
+		},
+	}}
+
+	raw := "NO_TOOL_NEEDED\n\n本地运行：\n```bash\nnpm install\nnpm run dev\n```\n"
+	calls, ok := parseModelToolDecision(raw, tools, "auto")
+	if !ok || len(calls) != 0 {
+		t.Fatalf("expected NO_TOOL_NEEDED with example bash fence to parse as 0 calls, got ok=%v calls=%#v", ok, calls)
+	}
 }

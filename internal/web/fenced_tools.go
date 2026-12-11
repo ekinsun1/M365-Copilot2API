@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"strings"
 )
@@ -27,6 +28,22 @@ func isCommentOnlyShellBody(body string) bool {
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "//") {
 			continue
 		}
+		return false
+	}
+	return true
+}
+
+// allowAnswerFenceToolCapture reports whether the post-router answer phase may
+// convert markdown code fences into executable tool calls. When the tool router
+// already ran and selected no tool (or when no tools are active / tool_choice
+// is "none"), markdown code blocks in the answer (such as ```bash run/deploy
+// examples) are documentation for the user and must never be hijacked as live
+// tool calls.
+func allowAnswerFenceToolCapture(planningMode string, routerRan bool, hasTools bool, toolChoice any) bool {
+	if !hasTools || fmt.Sprint(toolChoice) == "none" {
+		return false
+	}
+	if planningMode == "router" && routerRan {
 		return false
 	}
 	return true

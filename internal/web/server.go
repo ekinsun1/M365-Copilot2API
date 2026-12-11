@@ -2707,9 +2707,11 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	}
 	toolNames := extractToolNames(toolMaps)
 	// Unified validated tool router for both streaming and non-streaming turns.
-	// Only fall through to text answering when the router explicitly selects no
-	// tool (or non-required unparsed output falls back to answer+fence capture).
+	// Once the router has run and selected no tool, the answer phase is
+	// strictly a user-facing reply and must never hijack markdown code fences.
+	routerRan := false
 	if planningMode == "router" && len(toolMaps) > 0 && fmt.Sprint(body.ToolChoice) != "none" {
+		routerRan = true
 		routerCtx, routerCancel := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 		routePrompt := modelToolRouterPrompt(answerPrompt+"\n"+ledger.RouterContext(), toolMaps, body.ToolChoice)
 		log.Printf("[req-trace] id=%s stage=router_start prompt_len=%d", requestID, len(routePrompt))
@@ -2827,6 +2829,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		}
 		routerCancel()
 	}
+	allowAnswerFenceTools := allowAnswerFenceToolCapture(planningMode, routerRan, len(toolMaps) > 0, body.ToolChoice)
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 	defer cancel()
 	if body.Stream {
@@ -2898,6 +2901,9 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				return nil
 			}
 			text.WriteString(ev.Text)
+			if !allowAnswerFenceTools {
+				return emitText(ev.Text)
+			}
 			// Hold back only a fence that is a real declared tool call; an ordinary
 			// code block or JSON containing "command" is released in place so reply
 			// order and text are preserved.
@@ -3097,7 +3103,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			pending.WriteString(res.Text)
 		}
 		rawCalls := streamedTools
-		if len(rawCalls) == 0 {
+		if len(rawCalls) == 0 && allowAnswerFenceTools {
 			rawCalls = fencedToolCalls(text.String(), toolMaps, body.ToolChoice)
 		}
 		calls, rejected := validateCalls("stream", rawCalls)
@@ -3570,16 +3576,18 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		}
 	}
 	invalidDetectedTool := false
-	if rawCalls := fencedToolCalls(res.Text, toolMaps, body.ToolChoice); len(rawCalls) > 0 {
-		calls, rejected := validateCalls("fenced", rawCalls)
-		invalidDetectedTool = rejected > 0
-		if len(calls) > 0 {
-			calls = limitToolCalls(calls, adaptiveToolCallLimit(calls, configuredToolCallLimit(s.settings)))
-			if body.ParallelToolCalls != nil && !*body.ParallelToolCalls && len(calls) > 1 {
-				calls = calls[:1]
+	if allowAnswerFenceTools {
+		if rawCalls := fencedToolCalls(res.Text, toolMaps, body.ToolChoice); len(rawCalls) > 0 {
+			calls, rejected := validateCalls("fenced", rawCalls)
+			invalidDetectedTool = rejected > 0
+			if len(calls) > 0 {
+				calls = limitToolCalls(calls, adaptiveToolCallLimit(calls, configuredToolCallLimit(s.settings)))
+				if body.ParallelToolCalls != nil && !*body.ParallelToolCalls && len(calls) > 1 {
+					calls = calls[:1]
+				}
+				_ = writeToolResponse(w, id, model, body.Stream, body.shouldSendStreamUsage(), calls, res)
+				return
 			}
-			_ = writeToolResponse(w, id, model, body.Stream, body.shouldSendStreamUsage(), calls, res)
-			return
 		}
 	}
 	if rawCalls := nativeToolCalls(res.Events, body.Tools); len(rawCalls) > 0 {
