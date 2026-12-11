@@ -1,6 +1,7 @@
 package web
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -50,5 +51,25 @@ func TestWebAppAssetsServed(t *testing.T) {
 		if aw.Code != http.StatusOK {
 			t.Fatalf("asset %s status=%d", a, aw.Code)
 		}
+	}
+}
+
+func TestAdminSessionExposesBuildMetadata(t *testing.T) {
+	s := &Server{}
+	handler := s.Routes()
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/admin/session", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("/api/admin/session status=%d body=%q", w.Code, w.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("invalid json: %v", err)
+	}
+	if body["authenticated"] != false {
+		t.Fatalf("authenticated=%v, want false", body["authenticated"])
+	}
+	if body["version"] != Version || body["commit"] != Commit || body["buildTime"] != BuildTime {
+		t.Fatalf("build metadata mismatch: got=%#v want version=%q commit=%q buildTime=%q", body, Version, Commit, BuildTime)
 	}
 }

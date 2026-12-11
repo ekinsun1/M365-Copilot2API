@@ -1,81 +1,155 @@
-:root {
-  color-scheme: light dark;
-  --bg: #f5f5f7;
-  --surface: rgba(255, 255, 255, 0.72);
-  --surface-solid: #fff;
-  --surface-border: rgba(255, 255, 255, 0.5);
-  --line: rgba(0, 0, 0, 0.06);
-  --line-strong: rgba(0, 0, 0, 0.1);
-  --text: #1d1d1f;
-  --muted: #86868b;
-  --accent: #0071e3;
-  --accent-hover: #0077ed;
-  --green: #34c759;
-  --red: #ff3b30;
-  --orange: #ff9f0a;
-  --purple: #bf5af2;
-  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.04);
-  --shadow: 0 8px 32px rgba(0, 0, 0, 0.06);
-  --shadow-lg: 0 16px 48px rgba(0, 0, 0, 0.1);
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f5f7fb;
+  --bg-subtle: #edf1f8;
+  --surface: #ffffff;
+  --surface-elevated: rgba(255, 255, 255, 0.86);
+  --surface-muted: #f8fafc;
+  --hover: rgba(15, 23, 42, 0.045);
+  --border: rgba(15, 23, 42, 0.08);
+  --border-strong: rgba(15, 23, 42, 0.15);
+  --text: #0f172a;
+  --text-secondary: #475569;
+  --muted: #64748b;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-soft: rgba(37, 99, 235, 0.1);
+  --green: #10b981;
+  --green-soft: rgba(16, 185, 129, 0.12);
+  --red: #ef4444;
+  --red-soft: rgba(239, 68, 68, 0.1);
+  --orange: #f59e0b;
+  --orange-soft: rgba(245, 158, 11, 0.12);
+  --purple: #8b5cf6;
+  --purple-soft: rgba(139, 92, 246, 0.12);
+  --primary: #0f172a;
+  --primary-fg: #ffffff;
+  --primary-hover: #1e293b;
+  --ambient-a: rgba(37, 99, 235, 0.075);
+  --ambient-b: rgba(139, 92, 246, 0.06);
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 3px rgba(15, 23, 42, 0.03);
+  --shadow: 0 10px 30px -10px rgba(15, 23, 42, 0.1), 0 4px 12px -4px rgba(15, 23, 42, 0.05);
+  --shadow-lg: 0 24px 48px -12px rgba(15, 23, 42, 0.18), 0 8px 20px -8px rgba(15, 23, 42, 0.08);
+  --font-sans: "Inter", "SF Pro Display", "SF Pro Text", "PingFang SC", "Noto Sans SC",
+    "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --radius-sm: 8px;
   --radius: 14px;
-  --radius-sm: 10px;
-  --sidebar-w: 240px;
-  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
-  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
-  --ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
+  --radius-lg: 18px;
+  --sidebar-w: 248px;
+  --topbar-h: 58px;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 @media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #1c1c1e;
-    --surface: rgba(44, 44, 46, 0.75);
-    --surface-solid: #2c2c2e;
-    --surface-border: rgba(255, 255, 255, 0.06);
-    --line: rgba(255, 255, 255, 0.06);
-    --line-strong: rgba(255, 255, 255, 0.12);
-    --text: #f5f5f7;
-    --muted: #98989d;
-    --accent: #0a84ff;
-    --accent-hover: #409cff;
-    --green: #30d158;
-    --red: #ff453a;
-    --orange: #ff9f0a;
-    --purple: #bf5af2;
-    --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.15);
-    --shadow: 0 8px 32px rgba(0, 0, 0, 0.2);
-    --shadow-lg: 0 16px 48px rgba(0, 0, 0, 0.3);
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #0b0f17;
+    --bg-subtle: #111827;
+    --surface: #121826;
+    --surface-elevated: rgba(18, 24, 38, 0.84);
+    --surface-muted: #182132;
+    --hover: rgba(148, 163, 184, 0.09);
+    --border: rgba(148, 163, 184, 0.13);
+    --border-strong: rgba(148, 163, 184, 0.24);
+    --text: #f1f5f9;
+    --text-secondary: #cbd5e1;
+    --muted: #94a3b8;
+    --accent: #3b82f6;
+    --accent-hover: #60a5fa;
+    --accent-soft: rgba(59, 130, 246, 0.16);
+    --green: #34d399;
+    --green-soft: rgba(52, 211, 153, 0.14);
+    --red: #f87171;
+    --red-soft: rgba(248, 113, 113, 0.14);
+    --orange: #fbbf24;
+    --orange-soft: rgba(251, 191, 36, 0.14);
+    --purple: #a78bfa;
+    --purple-soft: rgba(167, 139, 250, 0.15);
+    --primary: #f8fafc;
+    --primary-fg: #0b0f17;
+    --primary-hover: #ffffff;
+    --ambient-a: rgba(59, 130, 246, 0.12);
+    --ambient-b: rgba(139, 92, 246, 0.1);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25), 0 1px 3px rgba(0, 0, 0, 0.18);
+    --shadow: 0 14px 36px -10px rgba(0, 0, 0, 0.45), 0 4px 12px -4px rgba(0, 0, 0, 0.28);
+    --shadow-lg: 0 28px 60px -12px rgba(0, 0, 0, 0.65), 0 10px 24px -8px rgba(0, 0, 0, 0.4);
   }
 }
 
-* {
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b0f17;
+  --bg-subtle: #111827;
+  --surface: #121826;
+  --surface-elevated: rgba(18, 24, 38, 0.84);
+  --surface-muted: #182132;
+  --hover: rgba(148, 163, 184, 0.09);
+  --border: rgba(148, 163, 184, 0.13);
+  --border-strong: rgba(148, 163, 184, 0.24);
+  --text: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --muted: #94a3b8;
+  --accent: #3b82f6;
+  --accent-hover: #60a5fa;
+  --accent-soft: rgba(59, 130, 246, 0.16);
+  --green: #34d399;
+  --green-soft: rgba(52, 211, 153, 0.14);
+  --red: #f87171;
+  --red-soft: rgba(248, 113, 113, 0.14);
+  --orange: #fbbf24;
+  --orange-soft: rgba(251, 191, 36, 0.14);
+  --purple: #a78bfa;
+  --purple-soft: rgba(167, 139, 250, 0.15);
+  --primary: #f8fafc;
+  --primary-fg: #0b0f17;
+  --primary-hover: #ffffff;
+  --ambient-a: rgba(59, 130, 246, 0.12);
+  --ambient-b: rgba(139, 92, 246, 0.1);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25), 0 1px 3px rgba(0, 0, 0, 0.18);
+  --shadow: 0 14px 36px -10px rgba(0, 0, 0, 0.45), 0 4px 12px -4px rgba(0, 0, 0, 0.28);
+  --shadow-lg: 0 28px 60px -12px rgba(0, 0, 0, 0.65), 0 10px 24px -8px rgba(0, 0, 0, 0.4);
+}
+
+*,
+*::before,
+*::after {
   box-sizing: border-box;
 }
 
 html,
 body {
   margin: 0;
+  padding: 0;
   min-height: 100%;
   max-width: 100%;
   overflow-x: hidden;
   background: var(--bg);
   color: var(--text);
-  font-family: "Inter", "SF Pro Display", "SF Pro Text", "Noto Sans SC",
-    -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  font-family: var(--font-sans);
   font-size: 14px;
-  line-height: 1.4706;
+  line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  transition: background 0.3s ease, color 0.3s ease;
 }
 
-button {
-  font: inherit;
-  letter-spacing: inherit;
-}
-
+button,
 input,
 select,
 textarea {
   font: inherit;
+  letter-spacing: inherit;
   color: inherit;
+}
+
+code,
+pre,
+.mono {
+  font-family: var(--font-mono);
+}
+
+::selection {
+  background: var(--accent-soft);
+  color: var(--accent);
 }

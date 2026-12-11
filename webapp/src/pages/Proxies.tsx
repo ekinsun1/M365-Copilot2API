@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
+import { Plus, RefreshCw } from "lucide-react";
 import { api } from "../api";
+import { type PushFn } from "../components";
 import { t } from "../i18n";
 
 type Proxy = {
@@ -12,8 +14,6 @@ type Proxy = {
   health: "" | "reachable" | "unreachable" | "upstream_error" | "cooldown";
 };
 
-type Push = (m: string, k?: "success" | "error" | "info") => void;
-
 function healthInfo(p: Proxy): { cls: string; label: string } {
   const inCooldown = p.cooldownUntil && new Date(p.cooldownUntil).getTime() > Date.now();
   if (inCooldown) return { cls: "cooldown", label: "Cooling down" };
@@ -25,7 +25,7 @@ function healthInfo(p: Proxy): { cls: string; label: string } {
   }
 }
 
-export function ProxiesPage({ push }: { push: Push }) {
+export function ProxiesPage({ push }: { push: PushFn }) {
   const [proxies, setProxies] = useState<Proxy[]>([]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
@@ -87,37 +87,62 @@ export function ProxiesPage({ push }: { push: Push }) {
   };
 
   return (
-    <div>
+    <div className="page-stack">
+      <div className="page-head">
+        <div>
+          <h2 className="page-title">{t("Proxy Pool")}</h2>
+          <p className="page-sub">{t("Configure outbound proxy routing")}</p>
+        </div>
+        <div className="page-actions">
+          <span className="badge mono">{proxies.length} {t("total")}</span>
+          <button type="button" className="btn btn-sm" disabled={busy} onClick={checkAll}>
+            <RefreshCw size={13} /> {t("Check all")}
+          </button>
+        </div>
+      </div>
+
       <div className="card">
-        <div className="card-head">{t("Add proxies")}</div>
+        <div className="card-head">
+          <span className="card-title">{t("Add proxies")}</span>
+        </div>
         <div className="card-body">
           <textarea
             className="form-input"
-            style={{ minHeight: 96, fontFamily: "ui-monospace, monospace", fontSize: 12, resize: "vertical" }}
+            style={{ minHeight: 96, fontFamily: "var(--font-mono)", fontSize: 12.5, resize: "vertical" }}
             placeholder={"http://user:pass@host:port\nsocks5://host:port"}
             value={input}
             onChange={(e) => setInput(e.target.value)}
           />
           <div className="form-hint">{t("One proxy per line. http/https/socks5 supported.")}</div>
-          <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
-            <button className="btn primary" disabled={busy} onClick={add}>{busy ? "…" : t("Add")}</button>
-            <button className="btn" disabled={busy} onClick={checkAll}>{t("Test connectivity")}</button>
+          <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
+            <button type="button" className="btn primary" disabled={busy} onClick={add}>
+              <Plus size={14} /> {busy ? "…" : t("Add")}
+            </button>
+            <button type="button" className="btn" disabled={busy} onClick={checkAll}>
+              <RefreshCw size={14} /> {t("Test connectivity")}
+            </button>
           </div>
         </div>
       </div>
 
       <div className="card">
         <div className="card-head">
-          <span>{t("Proxy Pool")}</span>
-          <span style={{ display: "inline-flex", gap: 8 }}>
-            <span style={{ fontSize: 12, color: "var(--muted)", alignSelf: "center" }}>{proxies.length} {t("total")}</span>
-            <button className="btn btn-sm" disabled={busy} onClick={checkAll}>{t("Check all")}</button>
-          </span>
+          <div className="card-title-group">
+            <span className="card-title">{t("Proxy Pool")}</span>
+            <span className="badge mono">{proxies.length} {t("total")}</span>
+          </div>
         </div>
         <div className="table-wrap">
           <table className="table">
             <thead>
-              <tr><th>{t("URL")}</th><th>{t("Status")}</th><th>{t("Latency")}</th><th>{t("Failures")}</th><th>{t("Cooldown until")}</th><th>{t("Actions")}</th></tr>
+              <tr>
+                <th>{t("URL")}</th>
+                <th>{t("Status")}</th>
+                <th>{t("Latency")}</th>
+                <th>{t("Failures")}</th>
+                <th>{t("Cooldown until")}</th>
+                <th>{t("Actions")}</th>
+              </tr>
             </thead>
             <tbody>
               {loading ? (
@@ -129,18 +154,18 @@ export function ProxiesPage({ push }: { push: Push }) {
                   const h = healthInfo(p);
                   return (
                     <tr key={p.url}>
-                      <td style={{ overflowWrap: "anywhere", whiteSpace: "normal", maxWidth: 260 }}>{p.url}</td>
+                      <td className="mono" style={{ fontSize: 12, maxWidth: 280 }}>{p.url}</td>
                       <td>
-                        <span className={`status ${h.cls}`}><span className="dot" />{t(h.label)}</span>
-                        {p.lastError ? <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>{p.lastError}</div> : null}
+                        <span className={`badge ${h.cls}`}><span className="badge-dot" />{t(h.label)}</span>
+                        {p.lastError ? <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 3 }}>{p.lastError}</div> : null}
                       </td>
-                      <td>{p.latencyMs ? `${p.latencyMs} ms` : "-"}</td>
-                      <td>{p.failures ?? 0}</td>
+                      <td style={{ fontVariantNumeric: "tabular-nums" }}>{p.latencyMs ? `${p.latencyMs} ms` : "-"}</td>
+                      <td style={{ fontVariantNumeric: "tabular-nums" }}>{p.failures ?? 0}</td>
                       <td style={{ color: "var(--muted)", fontSize: 12 }}>
                         {p.cooldownUntil && new Date(p.cooldownUntil).getTime() > Date.now() ? new Date(p.cooldownUntil).toLocaleString() : "-"}
                       </td>
                       <td>
-                        <button className="btn btn-sm danger" onClick={() => remove(p.url)}>{t("Delete")}</button>
+                        <button type="button" className="btn btn-sm danger" onClick={() => remove(p.url)}>{t("Delete")}</button>
                       </td>
                     </tr>
                   );

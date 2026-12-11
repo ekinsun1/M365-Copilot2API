@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
+import { RefreshCw, Trash2, AlertTriangle, ExternalLink } from "lucide-react";
 import { api } from "../api";
+import { type PushFn } from "../components";
 import { t } from "../i18n";
 
 type Conv = {
@@ -13,14 +15,12 @@ type Conv = {
   source?: string;
 };
 
-type Push = (m: string, k?: "success" | "error" | "info") => void;
-
 function fmtTime(ms?: number): string {
   if (!ms) return "-";
   return new Date(ms).toLocaleString();
 }
 
-export function ConversationsPage({ push }: { push: Push }) {
+export function ConversationsPage({ push }: { push: PushFn }) {
   const [rows, setRows] = useState<Conv[]>([]);
   const [warning, setWarning] = useState("");
   const [loading, setLoading] = useState(true);
@@ -66,25 +66,44 @@ export function ConversationsPage({ push }: { push: Push }) {
   };
 
   return (
-    <div>
+    <div className="page-stack">
+      <div className="page-head">
+        <div>
+          <h2 className="page-title">{t("Conversations")}</h2>
+          <p className="page-sub">{t("Manage cloud conversations")}</p>
+        </div>
+        <div className="page-actions">
+          <span className="badge mono">{rows.length} {t("total")}</span>
+          <button type="button" className="btn btn-sm" onClick={load}>
+            <RefreshCw size={13} /> {t("Reload")}
+          </button>
+          <button type="button" className="btn btn-sm danger" disabled={busy} onClick={cleanup}>
+            <Trash2 size={13} /> {busy ? "…" : t("Clean up all")}
+          </button>
+        </div>
+      </div>
+
       {warning ? (
-        <div className="card" style={{ marginBottom: 16 }}>
-          <div className="card-body" style={{ color: "var(--orange)", fontSize: 12.5 }}>{warning}</div>
+        <div className="callout warning">
+          <AlertTriangle size={16} />
+          <div className="callout-body"><p>{warning}</p></div>
         </div>
       ) : null}
+
       <div className="card">
         <div className="card-head">
-          <span>{t("Conversations")}</span>
-          <span style={{ display: "inline-flex", gap: 8 }}>
-            <span style={{ fontSize: 12, color: "var(--muted)", alignSelf: "center" }}>{rows.length} {t("total")}</span>
-            <button className="btn btn-sm" onClick={load}>{t("Reload")}</button>
-            <button className="btn btn-sm danger" disabled={busy} onClick={cleanup}>{busy ? "…" : t("Clean up all")}</button>
-          </span>
+          <span className="card-title">{t("Conversations")}</span>
         </div>
         <div className="table-wrap">
           <table className="table">
             <thead>
-              <tr><th>{t("Name")}</th><th>{t("Messages")}</th><th>{t("Account")}</th><th>{t("Last updated")}</th><th>{t("Actions")}</th></tr>
+              <tr>
+                <th>{t("Name")}</th>
+                <th>{t("Messages")}</th>
+                <th>{t("Account")}</th>
+                <th>{t("Last updated")}</th>
+                <th>{t("Actions")}</th>
+              </tr>
             </thead>
             <tbody>
               {loading ? (
@@ -96,15 +115,17 @@ export function ConversationsPage({ push }: { push: Push }) {
                   <tr key={c.conversationId}>
                     <td>
                       <b>{c.chatName || t("Untitled")}</b>
-                      <div style={{ fontSize: 11, color: "var(--muted)", overflowWrap: "anywhere" }}>{c.conversationId}</div>
+                      <div className="mono" style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>{c.conversationId}</div>
                     </td>
-                    <td>{c.messageCount ?? 0}</td>
-                    <td style={{ fontSize: 12 }}>{c.accountEmail || c.accountId || "-"}</td>
+                    <td><span className="badge mono">{c.messageCount ?? 0}</span></td>
+                    <td style={{ fontSize: 12.5 }}>{c.accountEmail || c.accountId || "-"}</td>
                     <td style={{ color: "var(--muted)", fontSize: 12 }}>{fmtTime(c.updateTimeUtc || c.createTimeUtc)}</td>
                     <td>
                       <span style={{ display: "inline-flex", gap: 6, flexWrap: "wrap" }}>
-                        <a className="btn btn-sm" href={`/conversation?id=${encodeURIComponent(c.conversationId)}`} target="_blank" rel="noreferrer">{t("View")}</a>
-                        <button className="btn btn-sm danger" onClick={() => remove(c)}>{t("Delete")}</button>
+                        <a className="btn btn-sm" href={`/conversation?id=${encodeURIComponent(c.conversationId)}`} target="_blank" rel="noreferrer">
+                          <ExternalLink size={12} /> {t("View")}
+                        </a>
+                        <button type="button" className="btn btn-sm danger" onClick={() => remove(c)}>{t("Delete")}</button>
                       </span>
                     </td>
                   </tr>

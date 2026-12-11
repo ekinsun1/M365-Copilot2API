@@ -723,7 +723,13 @@ func (s *Server) adminSession(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	mustChange := s.mustChangePassword
 	s.mu.Unlock()
-	jsonOut(w, map[string]bool{"authenticated": authenticated, "must_change_password": authenticated && mustChange})
+	jsonOut(w, map[string]any{
+		"authenticated":        authenticated,
+		"must_change_password": authenticated && mustChange,
+		"version":              Version,
+		"commit":               Commit,
+		"buildTime":            BuildTime,
+	})
 }
 
 func (s *Server) adminKeys(w http.ResponseWriter, r *http.Request) {

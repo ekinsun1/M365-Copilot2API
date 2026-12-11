@@ -1,4 +1,68 @@
 const AUTH_KEY = "m365_admin_session";
+const THEME_KEY = "m365_theme";
+
+export interface VersionInfo {
+  version: string;
+  commit?: string;
+  buildTime?: string;
+  go?: string;
+  uptimeSeconds?: number;
+  accounts?: number;
+  proxyPool?: number;
+}
+
+export type ThemeMode = "system" | "light" | "dark";
+
+export function getStoredTheme(): ThemeMode {
+  try {
+    const v = localStorage.getItem(THEME_KEY);
+    if (v === "light" || v === "dark" || v === "system") return v;
+  } catch {}
+  return "system";
+}
+
+export function applyTheme(mode: ThemeMode) {
+  try {
+    localStorage.setItem(THEME_KEY, mode);
+  } catch {}
+  if (typeof document !== "undefined") {
+    if (mode === "system") {
+      document.documentElement.removeAttribute("data-theme");
+    } else {
+      document.documentElement.setAttribute("data-theme", mode);
+    }
+  }
+}
+
+export function formatVersion(v?: string): string {
+  const s = (v ?? "").trim();
+  if (!s) return "dev";
+  return /^\d/.test(s) ? `v${s}` : s;
+}
+
+export function isCommitSha(c?: string): boolean {
+  return !!c && /^[0-9a-f]{7,40}$/i.test(c.trim());
+}
+
+export function formatBuildTime(iso?: string): string {
+  const s = (iso ?? "").trim();
+  if (!s || s === "unknown") return "-";
+  const d = new Date(s);
+  return Number.isNaN(d.getTime()) ? s : d.toLocaleString();
+}
+
+export function formatUptime(sec?: number): string {
+  if (sec === undefined || sec === null || Number.isNaN(sec) || sec < 0) return "-";
+  const total = Math.floor(sec);
+  const d = Math.floor(total / 86400);
+  const h = Math.floor((total % 86400) / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (d > 0) return `${d}d ${h}h ${m}m`;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
 
 export async function api(path: string, opts: { method?: string; body?: string } = {}): Promise<any> {
   const res = await fetch(path, {

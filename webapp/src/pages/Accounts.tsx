@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence } from "motion/react";
-import { FlaskConical, Play } from "lucide-react";
+import { FlaskConical, Play, Search, ExternalLink, Info, CheckCircle2, AlertTriangle } from "lucide-react";
 import { api } from "../api";
+import { Modal, type PushFn } from "../components";
 import { t } from "../i18n";
-import { Modal } from "../components";
 
 type Account = {
   id: string;
@@ -19,9 +19,7 @@ type Account = {
   boundProxy?: string;
 };
 
-type Push = (m: string, k?: "success" | "error" | "info") => void;
-
-export function AccountsPage({ push }: { push: Push }) {
+export function AccountsPage({ push }: { push: PushFn }) {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [selection, setSelection] = useState<Set<string>>(new Set());
   const [prompt, setPrompt] = useState("");
@@ -129,6 +127,7 @@ export function AccountsPage({ push }: { push: Push }) {
     }
     return true;
   });
+
   const allSelected = visible.length > 0 && visible.every((a) => selection.has(a.id));
   const toggleOne = (id: string, on: boolean) => setSelection((prev) => {
     const next = new Set(prev);
@@ -181,20 +180,29 @@ export function AccountsPage({ push }: { push: Push }) {
     }
   };
 
-  const msgClass = authMsg?.kind === "success" ? "highlight-box success" : authMsg?.kind === "error" ? "highlight-box warning" : "highlight-box";
+  const msgCls = authMsg?.kind === "success" ? "callout success" : authMsg?.kind === "error" ? "callout warning" : "callout";
 
   return (
-    <div>
+    <div className="page-stack">
       <div className="page-head">
         <div>
           <h2 className="page-title">{t("Account management")}</h2>
           <p className="page-sub">{t("Authorize and manage Microsoft accounts")}</p>
         </div>
-        <button className="btn primary" onClick={openTest}><FlaskConical size={14} /> {t("Test models")}</button>
+        <div className="page-actions">
+          <button type="button" className="btn primary" onClick={openTest}>
+            <FlaskConical size={14} /> {t("Test models")}
+          </button>
+        </div>
       </div>
 
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div className="card-head"><span className="card-title">{t("Add account")}</span></div>
+      <div className="card">
+        <div className="card-head">
+          <span className="card-title">{t("Add account")}</span>
+          <button type="button" className="btn btn-sm accent" onClick={startAuth}>
+            <ExternalLink size={13} /> {t("Start authorization")}
+          </button>
+        </div>
         <div className="card-body">
           <div className="onb-steps" style={{ marginBottom: 16 }}>
             {[
@@ -208,9 +216,6 @@ export function AccountsPage({ push }: { push: Push }) {
               </div>
             ))}
           </div>
-          <button className="btn primary" style={{ width: "100%", marginBottom: 12 }} onClick={startAuth}>
-            {t("Start authorization")}
-          </button>
           <label className="form-label">{t("Callback URL")}</label>
           <div className="copy-field">
             <input
@@ -220,13 +225,16 @@ export function AccountsPage({ push }: { push: Push }) {
               placeholder={t("Paste the full callback URL…")}
               autoComplete="off"
             />
-            <button className="btn primary" style={{ minWidth: 96 }} disabled={authBusy} onClick={submitCallback}>
+            <button type="button" className="btn primary" style={{ minWidth: 112 }} disabled={authBusy} onClick={submitCallback}>
               {authBusy ? "…" : t("Confirm and add")}
             </button>
           </div>
           {authMsg ? (
-            <div className={msgClass} style={{ marginTop: 12 }}>
-              <div className="highlight-box-title">{authMsg.text}</div>
+            <div className={msgCls} style={{ marginTop: 12 }}>
+              {authMsg.kind === "success" ? <CheckCircle2 size={16} /> : authMsg.kind === "error" ? <AlertTriangle size={16} /> : <Info size={16} />}
+              <div className="callout-body">
+                <div className="callout-title">{authMsg.text}</div>
+              </div>
             </div>
           ) : null}
           <input type="hidden" value={authState} readOnly />
@@ -235,36 +243,61 @@ export function AccountsPage({ push }: { push: Push }) {
 
       <div className="card">
         <div className="card-head">
-          <span className="card-title">{t("Authorized accounts")}</span>
+          <div className="card-title-group">
+            <span className="card-title">{t("Authorized accounts")}</span>
+            <span className="badge mono">{visible.length} / {accounts.length}</span>
+          </div>
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-            <input className="form-input" value={search} onChange={(e) => setSearch(e.target.value)} placeholder={t("Search accounts…")} style={{ width: 180, padding: "6px 10px", fontSize: 12 }} />
+            <div className="input-icon-wrap" style={{ width: 200 }}>
+              <Search size={14} className="input-icon" aria-hidden="true" />
+              <input
+                className="form-input"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder={t("Search accounts…")}
+                style={{ minHeight: 32, paddingTop: 5, paddingBottom: 5, fontSize: 12.5 }}
+              />
+            </div>
             <div className="seg">
               {(["all", "online", "cooldown", "offline"] as const).map((f) => (
-                <button key={f} className={filter === f ? "active" : ""} onClick={() => setFilter(f)}>
+                <button key={f} type="button" className={filter === f ? "active" : ""} onClick={() => setFilter(f)}>
                   {t(f === "all" ? "All" : f === "online" ? "Online" : f === "cooldown" ? "Cooldown" : "Offline")}
                 </button>
               ))}
             </div>
           </div>
         </div>
-        <div className="card-body" style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", borderBottom: "1px solid var(--line)" }}>
-          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
-            <input type="checkbox" checked={allSelected} onChange={(e) => toggleAll(e.target.checked)} /> {t("Select all")}
+
+        <div className="toolbar">
+          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, cursor: "pointer" }}>
+            <input type="checkbox" checked={allSelected} onChange={(e) => toggleAll(e.target.checked)} />
+            <span>{t("Select all")}</span>
           </label>
-          <span className="form-hint" style={{ margin: 0 }}>{selection.size} {t("selected")}</span>
-          <button className="btn btn-sm" onClick={() => batch({ scheduling: true })}>{t("Enable sched")}</button>
-          <button className="btn btn-sm danger" onClick={() => batch({ scheduling: false })}>{t("Disable sched")}</button>
-          <button className="btn btn-sm" onClick={() => batch({ webSearch: true })}>{t("Search on")}</button>
-          <button className="btn btn-sm danger" onClick={() => batch({ webSearch: false })}>{t("Search off")}</button>
-          <input className="form-input" value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder={t("System prompt for selected…")} style={{ flex: 1, minWidth: 160, padding: "6px 10px", fontSize: 12 }} />
-          <button className="btn btn-sm primary" onClick={() => prompt.trim() ? batch({ systemPrompt: prompt.trim() }) : push(t("Enter a system prompt first"), "error")}>{t("Apply prompt")}</button>
-          <button className="btn btn-sm" onClick={() => { if (!selection.size) { push(t("Select at least one account"), "error"); return; } if (confirm(t("Clear custom system prompt for selected accounts?"))) batch({ systemPrompt: "" }); }}>{t("Clear prompt")}</button>
+          <span className={`badge${selection.size > 0 ? " accent" : ""}`}>{selection.size} {t("selected")}</span>
+          <button type="button" className="btn btn-sm" onClick={() => batch({ scheduling: true })}>{t("Enable sched")}</button>
+          <button type="button" className="btn btn-sm danger" onClick={() => batch({ scheduling: false })}>{t("Disable sched")}</button>
+          <button type="button" className="btn btn-sm" onClick={() => batch({ webSearch: true })}>{t("Search on")}</button>
+          <button type="button" className="btn btn-sm danger" onClick={() => batch({ webSearch: false })}>{t("Search off")}</button>
+          <input
+            className="form-input"
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            placeholder={t("System prompt for selected…")}
+            style={{ flex: 1, minWidth: 160, minHeight: 30, padding: "4px 10px", fontSize: 12 }}
+          />
+          <button type="button" className="btn btn-sm primary" onClick={() => prompt.trim() ? batch({ systemPrompt: prompt.trim() }) : push(t("Enter a system prompt first"), "error")}>
+            {t("Apply prompt")}
+          </button>
+          <button type="button" className="btn btn-sm" onClick={() => { if (!selection.size) { push(t("Select at least one account"), "error"); return; } if (confirm(t("Clear custom system prompt for selected accounts?"))) batch({ systemPrompt: "" }); }}>
+            {t("Clear prompt")}
+          </button>
         </div>
+
         <div className="table-wrap">
           <table className="table">
             <thead>
               <tr>
-                <th style={{ width: 36 }}></th>
+                <th style={{ width: 38 }}></th>
                 <th>{t("Account")}</th>
                 <th>{t("Calls")}</th>
                 <th>{t("Status")}</th>
@@ -282,45 +315,61 @@ export function AccountsPage({ push }: { push: Push }) {
               ) : (
                 visible.map((a) => {
                   const statusKey = a.status === "online" ? "Online" : a.status === "cooldown" ? "Cooldown" : "Offline";
+                  const badgeCls = a.status === "online" ? "online" : a.status === "cooldown" ? "cooldown" : "offline";
                   return (
                     <tr key={a.id}>
-                      <td><input type="checkbox" checked={selection.has(a.id)} onChange={(e) => toggleOne(a.id, e.target.checked)} aria-label={a.email} /></td>
+                      <td>
+                        <input
+                          type="checkbox"
+                          checked={selection.has(a.id)}
+                          onChange={(e) => toggleOne(a.id, e.target.checked)}
+                          aria-label={a.email}
+                        />
+                      </td>
                       <td>
                         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                          <div style={{ width: 28, height: 28, borderRadius: "50%", background: "linear-gradient(135deg, var(--accent), var(--purple))", color: "#fff", display: "grid", placeItems: "center", fontSize: 11, fontWeight: 700, flexShrink: 0 }}>
-                            {(a.displayName || a.email || "M")[0]}
-                          </div>
+                          <div className="avatar">{(a.displayName || a.email || "M")[0].toUpperCase()}</div>
                           <div style={{ minWidth: 0 }}>
                             <b>{a.displayName || a.email}</b>
-                            <div style={{ fontSize: 11, color: "var(--muted)", overflowWrap: "anywhere" }}>{a.email}</div>
-                            <div style={{ display: "flex", gap: 4, marginTop: 3, flexWrap: "wrap" }}>
-                              {!a.webSearchEnabled && <span className="status warn"><span className="dot" />{t("No search")}</span>}
-                              {a.systemPrompt ? <span className="status online"><span className="dot" />{t("Custom prompt")}</span> : null}
+                            <div style={{ fontSize: 11.5, color: "var(--muted)", overflowWrap: "anywhere" }}>{a.email}</div>
+                            <div style={{ display: "flex", gap: 4, marginTop: 4, flexWrap: "wrap" }}>
+                              {!a.webSearchEnabled && <span className="badge warn"><span className="badge-dot" />{t("No search")}</span>}
+                              {a.systemPrompt ? <span className="badge accent"><span className="badge-dot" />{t("Custom prompt")}</span> : null}
                             </div>
                           </div>
                         </div>
                       </td>
-                      <td style={{ fontSize: 12 }}>{a.callCount ?? 0}</td>
+                      <td style={{ fontSize: 12.5, fontVariantNumeric: "tabular-nums" }}>{a.callCount ?? 0}</td>
                       <td>
-                        <span className={`status ${a.status === "online" ? "online" : a.status === "cooldown" ? "cooldown" : "offline"}`}>
-                          <span className="dot" />{t(statusKey)}
+                        <span className={`badge ${badgeCls}`}>
+                          <span className="badge-dot" />{t(statusKey)}
                         </span>
-                        {a.cooldownUntil ? <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>{new Date(a.cooldownUntil).toLocaleString()}</div> : null}
+                        {a.cooldownUntil ? (
+                          <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 3 }}>
+                            {new Date(a.cooldownUntil).toLocaleString()}
+                          </div>
+                        ) : null}
                       </td>
-                      <td style={{ color: "var(--muted)", fontSize: 12 }}>{a.updatedAt ? new Date(a.updatedAt).toLocaleString() : "-"}</td>
+                      <td style={{ color: "var(--muted)", fontSize: 12 }}>
+                        {a.updatedAt ? new Date(a.updatedAt).toLocaleString() : "-"}
+                      </td>
                       <td>
-                        <button className={`btn btn-sm${a.scheduleEnabled ? "" : " danger"}`} onClick={() => setSchedule(a.id, !a.scheduleEnabled)}>
+                        <button type="button" className={`btn btn-sm${a.scheduleEnabled ? "" : " danger"}`} onClick={() => setSchedule(a.id, !a.scheduleEnabled)}>
                           {a.scheduleEnabled ? t("Enabled") : t("Disabled")}
                         </button>
                       </td>
-                      <td style={{ fontSize: 11, color: "var(--muted)", maxWidth: 180, overflowWrap: "anywhere" }}>
-                        {a.boundProxy ? <span className="status online"><span className="dot" />{a.boundProxy}</span> : t("Direct")}
-                        <div style={{ marginTop: 4 }}>
-                          <button className="btn btn-sm" onClick={() => bindProxy(a)}>{t("Bind")}</button>
+                      <td style={{ fontSize: 11.5, color: "var(--muted)", maxWidth: 180 }}>
+                        {a.boundProxy ? (
+                          <span className="badge online mono" style={{ marginBottom: 4 }}><span className="badge-dot" />{a.boundProxy}</span>
+                        ) : (
+                          <span className="badge offline" style={{ marginBottom: 4 }}>{t("Direct")}</span>
+                        )}
+                        <div>
+                          <button type="button" className="btn btn-sm" onClick={() => bindProxy(a)}>{t("Bind")}</button>
                         </div>
                       </td>
                       <td>
-                        <button className="btn btn-sm danger" onClick={() => remove(a.id)}>{t("Delete")}</button>
+                        <button type="button" className="btn btn-sm danger" onClick={() => remove(a.id)}>{t("Delete")}</button>
                       </td>
                     </tr>
                   );
@@ -345,19 +394,25 @@ export function AccountsPage({ push }: { push: Push }) {
               <input className="form-input" value={testPrompt} onChange={(e) => setTestPrompt(e.target.value)} />
             </div>
             {testResult.status === "ok" ? (
-              <div className="highlight-box success">
-                <div className="highlight-box-title">{t("Healthy")} · {testResult.latencyMs} ms</div>
-                <p>{testResult.reply}</p>
+              <div className="callout success">
+                <CheckCircle2 size={16} />
+                <div className="callout-body">
+                  <div className="callout-title">{t("Healthy")} · {testResult.latencyMs} ms</div>
+                  <p>{testResult.reply}</p>
+                </div>
               </div>
             ) : testResult.status === "fail" ? (
-              <div className="highlight-box warning">
-                <div className="highlight-box-title">{t("Failed")}</div>
-                <p>{testResult.error}</p>
+              <div className="callout warning">
+                <AlertTriangle size={16} />
+                <div className="callout-body">
+                  <div className="callout-title">{t("Failed")}</div>
+                  <p>{testResult.error}</p>
+                </div>
               </div>
             ) : null}
             <div className="modal-actions">
-              <button className="btn" onClick={() => setTestOpen(false)}>{t("Close")}</button>
-              <button className="btn primary" disabled={testResult.status === "busy" || !testModel} onClick={runTest}>
+              <button type="button" className="btn" onClick={() => setTestOpen(false)}>{t("Close")}</button>
+              <button type="button" className="btn primary" disabled={testResult.status === "busy" || !testModel} onClick={runTest}>
                 {testResult.status === "busy" ? t("Testing…") : <><Play size={14} /> {t("Test")}</>}
               </button>
             </div>
