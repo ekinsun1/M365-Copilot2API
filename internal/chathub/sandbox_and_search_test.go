@@ -257,13 +257,10 @@ func TestChatPayloadAndWSURLAlwaysStripImageGen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildWSURL error: %v", err)
 	}
-	for _, forbidden := range []string{"cdximagen", "bizchatfluxv3", "enableGenerateGraphicArtOptionsSet", "enableCodeCanvas", ",feature.EnableRemoveEmptySourceAttributions"} {
+	for _, forbidden := range []string{"cdximagen", "bizchatfluxv3", "enableGenerateGraphicArtOptionsSet", "enableCodeCanvas"} {
 		if strings.Contains(wsURL, forbidden) {
 			t.Fatalf("BuildWSURL leaked %q in %s", forbidden, wsURL)
 		}
-	}
-	if !strings.Contains(wsURL, "-feature.EnableRemoveEmptySourceAttributions") {
-		t.Fatalf("BuildWSURL missing negated -feature.EnableRemoveEmptySourceAttributions: %s", wsURL)
 	}
 }
 

@@ -48,6 +48,23 @@ type rejectedToolCall struct {
 	Reason string
 }
 
+var (
+	strippedPSEnvMethodRe     = regexp.MustCompile(`(?i)(^|[\s=(,;{|&'"]):((?:GetEnvironmentVariable|SetEnvironmentVariable|ExpandEnvironmentVariables|GetFolderPath|GetCommandLineArgs)\()`)
+	strippedPSConvertMethodRe = regexp.MustCompile(`(?i)(^|[\s=(,;{|&'"]):((?:FromBase64String|ToBase64String)\()`)
+)
+
+// repairUpstreamStrippedBracketColons restores PowerShell static type qualifiers
+// like [System.Environment]:: or [System.Convert]:: when M365 ChatHub's server
+// citation scrubber strips bare single-token "[Environment]:" / "[Convert]:".
+func repairUpstreamStrippedBracketColons(s string) string {
+	if !strings.ContainsRune(s, ':') {
+		return s
+	}
+	s = strippedPSEnvMethodRe.ReplaceAllString(s, "${1}[System.Environment]::${2}")
+	s = strippedPSConvertMethodRe.ReplaceAllString(s, "${1}[System.Convert]::${2}")
+	return s
+}
+
 // normalizeToolArgsForSchema maps common synonymous argument keys
 // (e.g. "cmd" -> "command", "path" -> "file_path") when a tool's schema
 // declares one specific key, supplies default metadata like "description"
@@ -120,6 +137,14 @@ func normalizeToolArgsForSchema(args map[string]any, fn map[string]any) bool {
 		for k := range args {
 			if _, declared := props[k]; !declared {
 				delete(args, k)
+				changed = true
+			}
+		}
+	}
+	for _, key := range []string{"input", "command", "cmd", "code", "script"} {
+		if raw, ok := args[key].(string); ok {
+			if repaired := repairUpstreamStrippedBracketColons(raw); repaired != raw {
+				args[key] = repaired
 				changed = true
 			}
 		}

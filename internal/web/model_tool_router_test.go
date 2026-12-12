@@ -115,3 +115,40 @@ func TestParseModelToolDecisionFencedFallbackAndNoToolNeeded(t *testing.T) {
 		t.Fatalf("expected NO_TOOL_NEEDED to parse as empty, got ok=%v calls=%#v", noneOK, noneCalls)
 	}
 }
+
+func TestModelToolRouterPromptIncludesBracketColonCodeRuleAndRepairsPSCalls(t *testing.T) {
+	p := modelToolRouterPrompt("update env vars", testTools(), "auto")
+	if !strings.Contains(p, "[System.Environment]::") || !strings.Contains(p, "str | None") {
+		t.Fatalf("router prompt missing anti-bracket-colon stripping rule: %s", p)
+	}
+
+	execTools := []map[string]any{{
+		"type": "custom",
+		"function": map[string]any{
+			"name": "exec",
+			"parameters": map[string]any{
+				"type":                 "object",
+				"properties":           map[string]any{"input": map[string]any{"type": "string"}},
+				"required":             []any{"input"},
+				"additionalProperties": false,
+			},
+		},
+	}}
+
+	raw := `CALL_TOOL: exec({"input":"$b=:GetEnvironmentVariable('MUSE_BASE_URL','User'); :SetEnvironmentVariable('K','V','User'); [IO.File]::WriteAllBytes('a',:FromBase64String('QQ=='))"})`
+	calls, ok := parseModelToolDecision(raw, execTools, "auto")
+	if !ok || len(calls) != 1 {
+		t.Fatalf("expected 1 repaired call, got ok=%v calls=%#v", ok, calls)
+	}
+	var args map[string]string
+	if err := json.Unmarshal(calls[0].Arguments, &args); err != nil {
+		t.Fatalf("unmarshal args: %v", err)
+	}
+	want := `$b=[System.Environment]::GetEnvironmentVariable('MUSE_BASE_URL','User'); [System.Environment]::SetEnvironmentVariable('K','V','User'); [IO.File]::WriteAllBytes('a',[System.Convert]::FromBase64String('QQ=='))`
+	if args["input"] != want {
+		t.Fatalf("repaired input mismatch:\n got: %s\nwant: %s", args["input"], want)
+	}
+	if again := repairUpstreamStrippedBracketColons(args["input"]); again != args["input"] {
+		t.Fatalf("repairUpstreamStrippedBracketColons not idempotent: %s", again)
+	}
+}

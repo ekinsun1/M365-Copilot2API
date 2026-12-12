@@ -124,6 +124,7 @@ func modelToolRouterPrompt(prompt string, tools []map[string]any, choice any) st
 - Do not invent tools that are not in the list
 - If the user asks to create, edit, inspect, run, or verify files/commands on their machine or workspace, you MUST emit CALL_TOOL: ... for the matching client tool rather than returning NO_TOOL_NEEDED
 - Tools execute in the caller's environment; NEVER invoke or assume a built-in cloud Python/bash sandbox or /mnt/data container, and never refuse caller paths
+- In generated code/scripts, avoid bare single-token "[Name]:" adjacent to ":" (e.g. "[Environment]::", "[Convert]::", or Python "-> Optional[str]:") because the upstream formatter strips "[word]:"; always use dotted .NET names ("[System.Environment]::", "[System.Convert]::", "[System.IO.File]::") and Python union or spaced types ("-> str | None:", "-> Union[str, None]:", or "-> Optional[str] :")
 - If the user asks for fresh/online/real-time information: use a declared web-search/fetch tool if one exists in the list above; otherwise return NO_TOOL_NEEDED so the answering step can perform built-in web search
 - Output ONLY CALL_TOOL: ... line(s) or NO_TOOL_NEEDED with no extra commentary`
 	// Multi-turn: completed tool evidence (tool[...], tool_calls:) was already
