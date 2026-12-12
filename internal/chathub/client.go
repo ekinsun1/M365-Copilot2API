@@ -2,6 +2,7 @@ package chathub
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -427,6 +428,59 @@ type Client struct {
 	Dialer     *websocket.Dialer
 	Pool       *ConnPool
 	Trace      func(map[string]any)
+
+	uploadURL       string
+	blockedImgMu    sync.Mutex
+	blockedImgUntil map[[32]byte]time.Time
+}
+
+const (
+	blockedImageCacheTTL = 5 * time.Minute
+	maxBlockedImageCache = 128
+)
+
+func (c *Client) uploadEndpoint() string {
+	if c.uploadURL != "" {
+		return c.uploadURL
+	}
+	return "https://substrate.office.com/m365Copilot/UploadFile"
+}
+
+func (c *Client) isBlockedImage(sum [32]byte) bool {
+	c.blockedImgMu.Lock()
+	defer c.blockedImgMu.Unlock()
+	if c.blockedImgUntil == nil {
+		return false
+	}
+	until, ok := c.blockedImgUntil[sum]
+	if !ok {
+		return false
+	}
+	if !time.Now().Before(until) {
+		delete(c.blockedImgUntil, sum)
+		return false
+	}
+	return true
+}
+
+func (c *Client) markBlockedImage(sum [32]byte) {
+	now := time.Now()
+	c.blockedImgMu.Lock()
+	defer c.blockedImgMu.Unlock()
+	if c.blockedImgUntil == nil {
+		c.blockedImgUntil = make(map[[32]byte]time.Time)
+	}
+	if len(c.blockedImgUntil) >= maxBlockedImageCache {
+		for k, until := range c.blockedImgUntil {
+			if !now.Before(until) {
+				delete(c.blockedImgUntil, k)
+			}
+		}
+		if len(c.blockedImgUntil) >= maxBlockedImageCache {
+			c.blockedImgUntil = make(map[[32]byte]time.Time)
+		}
+	}
+	c.blockedImgUntil[sum] = now.Add(blockedImageCacheTTL)
 }
 
 func NewClient() *Client {
@@ -1326,137 +1380,267 @@ func (c *Client) downloadClient() *http.Client {
 	}
 }
 
+func parseUploadFailure(statusCode int, data []byte, statusText string) (errSummary string, isSanitization bool) {
+	var parsed struct {
+		Result struct {
+			Value   string `json:"value"`
+			Message string `json:"message"`
+		} `json:"result"`
+	}
+	_ = json.Unmarshal(data, &parsed)
+	val := strings.TrimSpace(parsed.Result.Value)
+	isSanitization = statusCode == http.StatusExpectationFailed ||
+		strings.EqualFold(val, "ImageSanitizationError") ||
+		strings.Contains(strings.ToLower(string(data)), "imagesanitizationerror")
+	if val != "" {
+		if statusCode > 0 {
+			return fmt.Sprintf("HTTP %d %s", statusCode, val), isSanitization
+		}
+		return val, isSanitization
+	}
+	if trimmed := strings.TrimSpace(statusText); trimmed != "" {
+		return trimmed, isSanitization
+	}
+	if statusCode > 0 {
+		return fmt.Sprintf("HTTP %d", statusCode), isSanitization
+	}
+	return "upload_failed", isSanitization
+}
+
 func (c *Client) uploadAttachments(ctx context.Context, acc Account, conversationID string, attachments []Attachment) error {
+	seen := make(map[string]*Attachment)
 	imageCount := 0
 	for i := range attachments {
 		a := &attachments[i]
+		a.DocID = ""
+		a.FileType = ""
+		a.UploadStatus = 0
+		a.UploadError = ""
 		if a.Type != "image" {
+			continue
+		}
+		if prev, ok := seen[a.URL]; ok {
+			a.DocID = prev.DocID
+			a.FileType = prev.FileType
+			if a.Name == "" {
+				a.Name = prev.Name
+			}
+			a.UploadStatus = prev.UploadStatus
+			a.UploadError = prev.UploadError
 			continue
 		}
 		imageCount++
 		if imageCount > maxAttachments {
 			return fmt.Errorf("too many image attachments: limit is %d", maxAttachments)
 		}
-		// For non-data URLs, download the image first
-		imageData := a.URL
-		if !strings.HasPrefix(a.URL, "data:") {
-			if err := validateRemoteDownloadURL(a.URL); err != nil {
-				return err
-			}
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.URL, nil)
-			if err != nil {
-				return fmt.Errorf("attachment %d: create request: %w", i, err)
-			}
-			resp, err := c.downloadClient().Do(req)
-			if err != nil {
-				return fmt.Errorf("attachment %d: download: %w", i, err)
-			}
-			body, err := io.ReadAll(io.LimitReader(resp.Body, maxAttachmentMiB<<20))
-			resp.Body.Close()
-			if err != nil {
-				return fmt.Errorf("attachment %d: read body: %w", i, err)
-			}
-			if resp.StatusCode != http.StatusOK {
-				return fmt.Errorf("attachment %d: HTTP %d", i, resp.StatusCode)
-			}
-			mimeType := resp.Header.Get("Content-Type")
-			if mimeType == "" {
-				mimeType = "image/png"
-			}
-			imageData = "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(body)
-		}
-		comma := strings.IndexByte(imageData, ',')
-		if comma < 0 {
-			return fmt.Errorf("invalid image data URL")
-		}
-		encoded := imageData[comma+1:]
-		if !strings.Contains(strings.ToLower(imageData[:comma]), ";base64") {
-			return fmt.Errorf("image URL is not base64")
-		}
-		if _, err := base64.StdEncoding.DecodeString(encoded); err != nil {
-			return fmt.Errorf("decode image: %w", err)
-		}
-		form := url.Values{}
-		form.Set("scenario", "UploadImage")
-		form.Set("conversationId", conversationID)
-		// The browser sends the complete data URL in FileBase64, including the
-		// media-type prefix. UploadFile accepts this form and returns docId.
-		// Live-verified 2026-08-08: UploadFile rejects multipart bodies
-		// (HTTP 400 InvalidRequest); it requires x-www-form-urlencoded like
-		// PyRIT's httpx client sends.
-		form.Set("FileBase64", imageData)
-		if c.Trace != nil {
-			c.Trace(map[string]any{"stage": "upload_start", "index": i, "conversation_id": conversationID, "mime_type": a.MimeType, "base64_length": len(encoded), "token_present": acc.AccessToken != ""})
-		}
-		form.Add("optionsSets", "cwcgptvsan")
-		form.Add("optionsSets", "flux_v3_gptv_enable_upload_multi_image_in_turn_wo_ch")
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://substrate.office.com/m365Copilot/UploadFile", strings.NewReader(form.Encode()))
-		if err != nil {
+		seen[a.URL] = a
+		if err := c.uploadSingleImage(ctx, acc, conversationID, i, a); err != nil {
 			return err
-		}
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		if acc.AccessToken != "" {
-			req.Header.Set("Authorization", "Bearer "+acc.AccessToken)
-		}
-		req.Header.Set("Accept", "application/json")
-		// Required by the enterprise Copilot UploadFile image-input path.
-		// This feature gate is documented in the prior reverse-proxy research
-		// and mirrors the PyRIT request flow.
-		req.Header.Set("X-Variants", "feature.EnableImageSupportInUploadFile")
-		req.Header.Set("X-Scenario", "OfficeWebIncludedCopilot")
-		req.Header.Set("Referer", "https://m365.cloud.microsoft/")
-		for k, vv := range c.HTTPHeader {
-			for _, v := range vv {
-				if k != "Origin" || v != "" {
-					req.Header.Add(k, v)
-				}
-			}
-		}
-		resp, err := c.HTTPClient.Do(req)
-		if err != nil {
-			log.Printf("[upload] http error: %v", err)
-			continue
-		}
-		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-		resp.Body.Close()
-		if readErr != nil {
-			log.Printf("[upload] read error: %v", readErr)
-			continue
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			log.Printf("[upload] status %s: %s", resp.Status, strings.TrimSpace(string(data[:minInt(len(data), 500)])))
-			continue
-		}
-		var out struct {
-			DocID    string `json:"docId"`
-			FileName string `json:"fileName"`
-			FileType string `json:"fileType"`
-			Result   struct {
-				Value string `json:"value"`
-			} `json:"result"`
-		}
-		if err := json.Unmarshal(data, &out); err != nil {
-			log.Printf("[upload] json error: %v", err)
-			continue
-		}
-		if out.Result.Value != "Success" || out.DocID == "" {
-			log.Printf("[upload] failed: %s", strings.TrimSpace(string(data)))
-			continue
-		}
-		a.DocID = out.DocID
-		a.FileType = strings.TrimPrefix(strings.ToLower(out.FileType), ".")
-		// ChatHub's ImageFile annotation uses jpg for JPEG uploads.
-		if a.FileType == "jpeg" {
-			a.FileType = "jpg"
-		}
-		if a.Name == "" {
-			a.Name = out.FileName
-		}
-		if c.Trace != nil {
-			c.Trace(map[string]any{"stage": "upload_success", "doc_id": a.DocID, "file_name": a.Name, "file_type": a.FileType})
 		}
 	}
 	return nil
+}
+
+func (c *Client) uploadSingleImage(ctx context.Context, acc Account, conversationID string, i int, a *Attachment) error {
+	// For non-data URLs, download the image first
+	imageData := a.URL
+	if !strings.HasPrefix(a.URL, "data:") {
+		if err := validateRemoteDownloadURL(a.URL); err != nil {
+			return err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.URL, nil)
+		if err != nil {
+			return fmt.Errorf("attachment %d: create request: %w", i, err)
+		}
+		resp, err := c.downloadClient().Do(req)
+		if err != nil {
+			return fmt.Errorf("attachment %d: download: %w", i, err)
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxAttachmentMiB<<20))
+		resp.Body.Close()
+		if err != nil {
+			return fmt.Errorf("attachment %d: read body: %w", i, err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("attachment %d: HTTP %d", i, resp.StatusCode)
+		}
+		mimeType := resp.Header.Get("Content-Type")
+		if mimeType == "" {
+			mimeType = "image/png"
+		}
+		imageData = "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(body)
+	}
+	comma := strings.IndexByte(imageData, ',')
+	if comma < 0 {
+		return fmt.Errorf("invalid image data URL")
+	}
+	encoded := imageData[comma+1:]
+	if !strings.Contains(strings.ToLower(imageData[:comma]), ";base64") {
+		return fmt.Errorf("image URL is not base64")
+	}
+	rawBytes, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return fmt.Errorf("decode image: %w", err)
+	}
+	imgSum := sha256.Sum256(rawBytes)
+	if c.isBlockedImage(imgSum) {
+		a.UploadStatus = http.StatusExpectationFailed
+		a.UploadError = "HTTP 417 ImageSanitizationError"
+		if c.Trace != nil {
+			c.Trace(map[string]any{"stage": "upload_rejected", "index": i, "conversation_id": conversationID, "status": a.UploadStatus, "error": a.UploadError, "cached": true})
+		}
+		return nil
+	}
+	form := url.Values{}
+	form.Set("scenario", "UploadImage")
+	form.Set("conversationId", conversationID)
+	// The browser sends the complete data URL in FileBase64, including the
+	// media-type prefix. UploadFile accepts this form and returns docId.
+	// Live-verified 2026-08-08: UploadFile rejects multipart bodies
+	// (HTTP 400 InvalidRequest); it requires x-www-form-urlencoded like
+	// PyRIT's httpx client sends.
+	form.Set("FileBase64", imageData)
+	if c.Trace != nil {
+		c.Trace(map[string]any{"stage": "upload_start", "index": i, "conversation_id": conversationID, "mime_type": a.MimeType, "base64_length": len(encoded), "token_present": acc.AccessToken != ""})
+	}
+	form.Add("optionsSets", "cwcgptvsan")
+	form.Add("optionsSets", "flux_v3_gptv_enable_upload_multi_image_in_turn_wo_ch")
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.uploadEndpoint(), strings.NewReader(form.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if acc.AccessToken != "" {
+		req.Header.Set("Authorization", "Bearer "+acc.AccessToken)
+	}
+	req.Header.Set("Accept", "application/json")
+	// Required by the enterprise Copilot UploadFile image-input path.
+	// This feature gate is documented in the prior reverse-proxy research
+	// and mirrors the PyRIT request flow.
+	req.Header.Set("X-Variants", "feature.EnableImageSupportInUploadFile")
+	req.Header.Set("X-Scenario", "OfficeWebIncludedCopilot")
+	req.Header.Set("Referer", "https://m365.cloud.microsoft/")
+	for k, vv := range c.HTTPHeader {
+		for _, v := range vv {
+			if k != "Origin" || v != "" {
+				req.Header.Add(k, v)
+			}
+		}
+	}
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		a.UploadError = err.Error()
+		log.Printf("[upload] http error: %v", err)
+		return nil
+	}
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	resp.Body.Close()
+	if readErr != nil {
+		a.UploadError = readErr.Error()
+		log.Printf("[upload] read error: %v", readErr)
+		return nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errSummary, isSanitization := parseUploadFailure(resp.StatusCode, data, resp.Status)
+		a.UploadStatus = resp.StatusCode
+		a.UploadError = errSummary
+		if isSanitization {
+			c.markBlockedImage(imgSum)
+		}
+		if c.Trace != nil {
+			c.Trace(map[string]any{"stage": "upload_rejected", "index": i, "conversation_id": conversationID, "status": resp.StatusCode, "error": errSummary, "cached": false})
+		}
+		log.Printf("[upload] status %s: %s", resp.Status, strings.TrimSpace(string(data[:minInt(len(data), 500)])))
+		return nil
+	}
+	var out struct {
+		DocID    string `json:"docId"`
+		FileName string `json:"fileName"`
+		FileType string `json:"fileType"`
+		Result   struct {
+			Value string `json:"value"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		a.UploadStatus = resp.StatusCode
+		a.UploadError = err.Error()
+		log.Printf("[upload] json error: %v", err)
+		return nil
+	}
+	if out.Result.Value != "Success" || out.DocID == "" {
+		errSummary, isSanitization := parseUploadFailure(resp.StatusCode, data, "")
+		a.UploadStatus = resp.StatusCode
+		a.UploadError = errSummary
+		if isSanitization {
+			c.markBlockedImage(imgSum)
+		}
+		log.Printf("[upload] failed: %s", strings.TrimSpace(string(data)))
+		return nil
+	}
+	a.DocID = out.DocID
+	a.FileType = strings.TrimPrefix(strings.ToLower(out.FileType), ".")
+	// ChatHub's ImageFile annotation uses jpg for JPEG uploads.
+	if a.FileType == "jpeg" {
+		a.FileType = "jpg"
+	}
+	if a.Name == "" {
+		a.Name = out.FileName
+	}
+	if c.Trace != nil {
+		c.Trace(map[string]any{"stage": "upload_success", "doc_id": a.DocID, "file_name": a.Name, "file_type": a.FileType})
+	}
+	return nil
+}
+
+func attachmentUploadNotice(attachments []Attachment) string {
+	type statusCount struct {
+		succeeded   int
+		sanitized   int
+		otherFailed int
+		reasons     []string
+	}
+	seenURL := make(map[string]bool)
+	seenReason := make(map[string]bool)
+	var sc statusCount
+	for _, a := range attachments {
+		if a.Type != "image" {
+			continue
+		}
+		key := a.URL
+		if key != "" {
+			if seenURL[key] {
+				continue
+			}
+			seenURL[key] = true
+		}
+		if a.UploadError == "" {
+			if a.DocID != "" {
+				sc.succeeded++
+			}
+			continue
+		}
+		if a.UploadStatus == http.StatusExpectationFailed || strings.Contains(a.UploadError, "ImageSanitizationError") {
+			sc.sanitized++
+		} else {
+			sc.otherFailed++
+		}
+		if !seenReason[a.UploadError] {
+			seenReason[a.UploadError] = true
+			sc.reasons = append(sc.reasons, a.UploadError)
+		}
+	}
+	if sc.sanitized == 0 && sc.otherFailed == 0 {
+		return ""
+	}
+	reasonText := strings.Join(sc.reasons, "; ")
+	if sc.sanitized > 0 {
+		prefix := fmt.Sprintf("%d image attachment(s) could not be delivered", sc.sanitized)
+		if sc.succeeded > 0 {
+			prefix = fmt.Sprintf("%d image attachment(s) succeeded, while %d image attachment(s) were rejected", sc.succeeded, sc.sanitized)
+		}
+		return fmt.Sprintf("[GATEWAY ATTACHMENT NOTICE: %s because Microsoft M365 Copilot UploadFile blocked them with %s (upstream image content safety/sanitization filter). Blocked images are NOT visible to the model.\n- If the user's current request asks to view, analyze, describe, or explain the blocked image: DO NOT call exec/view_image/file-reading tools to read the file again, DO NOT fabricate or guess any visual details, and explicitly tell the user in their language that Microsoft M365 upstream safety filtering (HTTP 417 ImageSanitizationError) blocked this image so it cannot be viewed; suggest sending a different, cropped, or non-sensitive image.\n- If the user's current request has moved on to another task unrelated to the blocked image (or asks about another uploaded image that succeeded), handle the current request normally.]", prefix, reasonText)
+	}
+	return fmt.Sprintf("[GATEWAY ATTACHMENT NOTICE: %d image attachment(s) failed to upload to Microsoft M365 Copilot (%s) and could not be viewed by the model. If the user's current request asks about that image, DO NOT guess its contents or repeatedly invoke view_image/file-reading tools; inform the user that the upstream image upload failed.]", sc.otherFailed, reasonText)
 }
 
 func shouldDisableCodeInterpreter(req Request) bool {
@@ -1481,7 +1665,22 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 		deviceOS = "Windows"
 	}
 	hasNativeToolPlugins := req.MCPServerURL != ""
-	text := toolProtocolPrompt(req.Text, req.Tools, req.ToolChoice, hasNativeToolPlugins)
+	reqText := req.Text
+	if notice := attachmentUploadNotice(req.Attachments); notice != "" {
+		if strings.TrimSpace(reqText) == "" {
+			reqText = notice
+		} else {
+			reqText = strings.TrimSpace(reqText) + "\n\n" + notice
+		}
+	}
+	text := toolProtocolPrompt(reqText, req.Tools, req.ToolChoice, hasNativeToolPlugins)
+	activeAttachments := make([]Attachment, 0, len(req.Attachments))
+	for _, a := range req.Attachments {
+		if a.UploadError != "" {
+			continue
+		}
+		activeAttachments = append(activeAttachments, a)
+	}
 	federatedConns := req.ConnectedFederatedIDs
 	if len(federatedConns) == 0 {
 		federatedConns = []string{"dummyId"}
@@ -1504,7 +1703,7 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 	}
 	message := map[string]any{
 		"author":                "user",
-		"attachments":           req.Attachments,
+		"attachments":           activeAttachments,
 		"inputMethod":           "Keyboard",
 		"text":                  text,
 		"entityAnnotationTypes": []string{"People", "File", "Event", "Email", "TeamsMessage"},
@@ -1523,11 +1722,13 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 	}
 	// The browser does not send an OpenAI attachments array to ChatHub. It
 	// sends a file annotation after the file has been uploaded by Office.
-	annotations := make([]any, 0, len(req.Attachments))
-	for _, a := range req.Attachments {
-		if a.Type != "image" || a.DocID == "" {
+	annotations := make([]any, 0, len(activeAttachments))
+	seenDocID := make(map[string]bool, len(activeAttachments))
+	for _, a := range activeAttachments {
+		if a.Type != "image" || a.DocID == "" || seenDocID[a.DocID] {
 			continue
 		}
+		seenDocID[a.DocID] = true
 		if a.Name == "" {
 			a.Name = "image." + a.FileType
 		}
@@ -1554,7 +1755,7 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 	// Restore the old gateway's multimodal injection path. The historical
 	// implementation merged imageUrl/imageBase64 directly into message rather
 	// than relying solely on the newer attachments array.
-	for _, a := range req.Attachments {
+	for _, a := range activeAttachments {
 		if a.Type != "image" || a.URL == "" {
 			continue
 		}
