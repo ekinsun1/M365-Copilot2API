@@ -1,8 +1,9 @@
 # M365 Copilot2API
 
 <p align="center">
-  <img src="https://img.shields.io/github/license/HEXUXIU/M365-Copilot2API" alt="License">
+  <img src="https://img.shields.io/github/license/ekinsun1/M365-Copilot2API" alt="License">
   <img src="https://img.shields.io/badge/Go-1.23%2B-00ADD8?logo=go" alt="Go Version">
+  <img src="https://img.shields.io/badge/Docker-GHCR%20Multi--Arch-2496ED?logo=docker" alt="Docker GHCR">
   <img src="https://img.shields.io/badge/API-OpenAI%20Compatible-412991?logo=openai" alt="OpenAI Compatible">
   <img src="https://img.shields.io/badge/API-Anthropic%20Compatible-FF6B6B?logo=anthropic" alt="Anthropic Compatible">
 </p>
@@ -17,7 +18,9 @@
   <a href="README.en.md"><b>English</b></a>
 </p>
 
-M365 Copilot2API 是一个用 Go 编写的自托管网关，把微软 365 Copilot 商业订阅背后的 **ChatHub 私有协议**（WebSocket）翻译成标准的 **OpenAI / Anthropic 兼容 API**。Claude Code、OpenCode、Cursor 以及任何 OpenAI 客户端都可以直接用熟悉的格式调用 M365 Copilot。
+M365 Copilot2API 是一个用 Go 编写的自托管网关，把微软 365 Copilot 商业订阅背后的 **ChatHub 私有协议**（WebSocket）翻译成标准的 **OpenAI / Anthropic 兼容 API**。Claude Code、OpenCode、Cursor、Codex、CherryStudio 以及任何 OpenAI 客户端都可以直接用熟悉的格式调用 M365 Copilot。
+
+> 本仓库基于 [`HEXUXIU/M365-Copilot2API`](https://github.com/HEXUXIU/M365-Copilot2API) Fork 维护，重点针对 **Agent 工具链稳定性、沙盒脱困、在线联网检索、多账号每日限额容灾、防 504 流式保活、私有标签清洗、Docker 多架构镜像与控制台体验** 进行了持续加固。
 
 工作原理概括：**ChatHub 私有协议 ⇄ OpenAI / Anthropic 兼容 API**。连接握手、心跳保活、事件流解析、工具调用转换全部封装在 `internal/chathub` 层，对外只暴露 `/v1/chat/completions`、`/v1/messages` 等标准端点。
 
@@ -60,18 +63,44 @@ M365 Copilot2API 是一个用 Go 编写的自托管网关，把微软 365 Copilo
 | OpenAI Responses `/v1/responses` | 兼容 Responses 协议（Codex 等客户端） |
 | Anthropic 兼容 `/v1/messages` | Claude Code / Cursor 直连 |
 | SSE 流式输出 | 逐字实时返回，`stream: true` |
-| 工具调用转换 | OpenAI function calling ⇄ M365 工具协议（`router` 规划模式，实测可用；详见 [09 号报告](docs/har-mining/09-tool-planning-modes.md)） |
-| 内容键会话复用 | 以对话上下文为键复用云端对话，命中时只发送增量消息（类似 DeepSeek 上下文缓存） |
+| 工具调用转换 | OpenAI / Anthropic / Responses 工具协议 ⇄ M365 工具协议（紧凑 `router` 模式：自动禁用工具轮次上游沙盒、保留 `BingWebSearch` / `web_search` 在线检索，并禁止回答阶段误劫持 Markdown 代码块） |
+| 内容键会话复用 | 以对话上下文为键复用云端对话，命中时只发送增量消息；当 `TTL=0` 或 `after_response` 时自动关闭 `convCache` 进入完全无状态模式，杜绝旧会话沙盒污染 |
 | 会话显式绑定 | `X-M365-Session-Id` 请求头精确指定要继续的会话 |
-| 自动清理 | 按闲置时间（默认 2h）或保留数量回收云端对话 |
-| 多账号管理 | PKCE 授权 + 账号轮询 + 故障自动转移 |
-| API Key 管理 | 控制台创建 / 撤销 / 回读 |
+| 自动清理 | 按闲置时间（默认 2h）、保留数量或响应后即时回收云端对话 |
+| 多账号管理与容灾 | PKCE 授权 + 轮询 + 连接池预热 + 前置故障静默切号；自动识别**每日聊天限额**并进入可配置多小时冷却（默认 12h），到期自动释放 |
+| 流式保活与输出清洗 | `router` 阶段早期 SSE keepalive 心跳防反代 504 超时；流式/非流式统一剥离上游引用控制符与多词/多语言私有实体标签（如 `<Vals AI>`、`<Responses API>`、`<人物>` 等） |
+| API Key 管理 | 控制台创建 / 撤销（创建时仅展示一次明文，落盘仅存前缀与 SHA-256 哈希） |
 | 代理池 | HTTP / HTTPS / SOCKS5 代理轮换、健康检查、失败冷却 |
-| 用量统计 | 按 key / 账号 / 模型 / 端点聚合（`usage.jsonl`） |
+| 用量与 SLA 统计 | 按 key / 账号 / 模型 / 端点聚合（`usage.jsonl`），并提供 `/api/metrics` SLA 指标 |
 | 缓存命中统计 | 命中率、节省 token 仪表盘 |
 | 多模态输入 | 支持图片等附件（base64 data URL / https URL），自动完成 M365 上传与消息注解注入 |
-| 图像生成 | `/v1/images/generations` |
-| Web 控制台 | 账号、密钥、代理池、模型、对话、日志一屏管理 |
+| 图像生成 | `/v1/images/generations`、`/v1/images/edits` 与异步任务 `/v1/images/tasks`（绕过反代超时，支持按账号容灾） |
+| Web 控制台 | 现代化 React 控制台（亮/暗主题切换、实时版本/Commit 显示），一屏管理账号冷却、密钥、代理池、模型、对话与日志 |
+
+## 近期核心修复与加固（Fork 增强）
+
+相对于上游基线，当前版本已完成以下关键稳定性与工程修复：
+
+1. **彻底解决工具沙盒被困与联网检索失效**：
+   - 在 `router` 与工具调用轮次自动禁用 M365 上游沙盒，防止模型被限制在云端沙盒内无法调用客户端本地工具；
+   - 修复工具声明与 `BingWebSearch` 的冲突，保留工具调用期间的在线联网能力，并支持服务端 `web_search` 声明与扁平化 tool schema；
+   - 默认单次工具结果注入上限由 `4000` 字节提升至可配置的 `40000` 字节（`M365_TOOL_RESULT_LIMIT`），并将路由器证据账本与最终回答上下文安全隔离。
+2. **消除工具循环劫持与长思考 504 超时**：
+   - 当 `router` 已明确输出 `NO_TOOL_NEEDED` 或无可用工具/`tool_choice: "none"` 时，回答阶段不再通过 `fencedToolCalls` 劫持正文里的说明性 ```` ```bash ```` / ```` ```powershell ```` 代码块，避免客户端无限重复执行示例命令；
+   - `router` 规划与深度推理期间定期发送 SSE keepalive 注释帧，防止 Cloudflare / Nginx 等反向代理触发 504 超时；
+   - 修复未向客户端输出内容前的上游失败容灾逻辑，并精简路由 Prompt 降低超时概率。
+3. **每日聊天限额识别、多级冷却与连接池加固**：
+   - 自动识别微软“已达到每日聊天限制 / daily chat limit”提示，将对应账号转入 `1–48` 小时可配置长冷却（`M365_DAILY_LIMIT_COOLDOWN_HOURS`，默认 `12` 小时）并无缝切换下一个健康账号，到期自动释放（亦可在控制台手动清除冷却）；
+   - 修复 WebSocket 读超时对连接池的污染问题，增加后台连接池预热与周期性恢复探测。
+4. **完全无状态反污染与长上下文边界**：
+   - 当 `M365_SESSION_TTL_MINUTES=0`、`M365_CONTEXT_TTL_MINUTES=0` 或 `M365_CLEANUP_MODE=after_response` 时自动禁用 `conversation_cache`（`convCache`），避免复用已关闭或被污染的云端会话；
+   - 经 `gpt-5.6-reasoning` 头/中/尾埋针实测，`128K`–`512K` 上下文可稳定无损通过，而 `1M`（单帧约 `4.9 MB`）会触发微软 WebSocket 入口拒收秒断，推荐将 `M365_CONTEXT_WINDOW` 设在 `128000`–`512000` 之间。
+5. **私有标签与引用控制符全链路清洗**：
+   - 修复多词带空格/符号标签（如 `<Vals AI>...</Vals AI>`、`<Responses API>...</Responses API>`、`<Agents API>...</Agents API>`）、非 ASCII 标签（如 `<影剧>`、`<人物>`）以及流式跨分片拆解和长段落冲洗时的漏剥问题，同时保留代码泛型（`List<String>`）、URL（`<https://...>`）与比较运算符不被误伤。
+6. **模型目录精简、异步生图与 CI/CD 容器化**：
+   - 内置模型目录聚焦为 `gpt-5.6-reasoning`（仍支持控制台自定义 `modelMappings`）；
+   - 新增 `/v1/images/tasks` 异步图像任务接口与 `/api/metrics` 指标端点；
+   - 补齐 `Dockerfile`、`docker-compose.yml` 与 GitHub Actions 自动测试及 GHCR 多架构镜像构建（`linux/amd64`、`linux/arm64`）。
 
 ## 架构
 
@@ -95,9 +124,9 @@ M365 Copilot2API 是一个用 Go 编写的自托管网关，把微软 365 Copilo
 - Go 1.23+（`go.mod` 声明的最低版本）
 - Windows / Linux 均可；Windows 上推荐用仓库自带的 `manage.py` 管理生命周期
 
-### 预编译二进制（推荐）
+### 预编译二进制
 
-从 [GitHub Releases](https://github.com/HEXUXIU/M365-Copilot2API/releases) 下载对应平台的二进制：
+从 [GitHub Releases](https://github.com/ekinsun1/M365-Copilot2API/releases) 下载对应平台的二进制：
 
 | 平台 | 架构 | 文件 |
 |------|------|------|
@@ -119,7 +148,7 @@ chmod +x m365-copilot2api-linux-amd64
 ### 源码编译
 
 ```powershell
-git clone https://github.com/HEXUXIU/M365-Copilot2API.git
+git clone https://github.com/ekinsun1/M365-Copilot2API.git
 cd M365-Copilot2API
 
 # 设置管理员密码（可选，默认 admin123），生产环境务必设置强密码
@@ -150,9 +179,42 @@ python manage.py stop     # 停止服务
 
 直接运行二进制则默认只监听内网 `http://127.0.0.1:4141`，可通过环境变量 `M365_LISTEN` 覆盖。
 
-### Docker 部署
+### Docker 部署（推荐）
 
-> 官方不提供 Dockerfile。如需容器化部署，可自行基于预编译二进制或源码构建镜像，或在 Discussions 交流社区方案。
+仓库已内置 `Dockerfile`、`docker-compose.yml`，并通过 GitHub Actions 自动构建多架构镜像（`linux/amd64`、`linux/arm64`）推送到 GHCR：
+
+```yaml
+services:
+  m365-copilot2api:
+    image: ghcr.io/ekinsun1/m365-copilot2api:latest
+    container_name: m365-copilot2api
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4141:4141"
+    environment:
+      M365_LISTEN: 0.0.0.0:4141
+      M365_DATA_DIR: /data
+      M365_CONFIG: /data/accounts.json
+      M365_TOKEN_CACHE: /data/token-cache.json
+      M365_SESSION_CACHE: /data/sessions.json
+      M365_API_KEYS: /data/api-keys.json
+      M365_ADMIN_PASSWORD_FILE: /data/admin-password
+      M365_ADMIN_PASSWORD_BOOTSTRAP_FILE: /run/secrets/m365_admin_password
+      # 推荐无状态防串话/防沙盒污染配置（配合多账号每日限额容灾切号）：
+      M365_SESSION_TTL_MINUTES: "0"
+      M365_CONTEXT_TTL_MINUTES: "0"
+      M365_CONTEXT_SIMILARITY: "1.0"
+      M365_CLEANUP_MODE: "after_response"
+      M365_AUTO_CLEANUP: "true"
+      M365_CHAT_TIMEOUT_SECONDS: "300"
+      M365_FIRST_TOKEN_TIMEOUT_SECONDS: "40"
+      M365_IMAGE_TIMEOUT_SECONDS: "150"
+    volumes:
+      - ./data:/data
+      - ./secrets/m365_admin_password:/run/secrets/m365_admin_password:ro
+```
+
+> 容器内默认以非 root 用户 `m365`（`uid=100, gid=101`）运行，请确保宿主机挂载的 `./data` 目录及其中的 JSON 文件属主为 `100:101`。如宿主机无可用 IPv6 路由，可追加 `M365_FORCE_IPV4: "1"`。
 
 ### 初始化与第一次调用
 
@@ -180,15 +242,17 @@ python manage.py stop     # 停止服务
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | `M365_LISTEN` | `127.0.0.1:4141` | 监听地址（`manage.py` 与 Docker 内置为 `0.0.0.0:4141`） |
-| `M365_ADMIN_PASSWORD` | `admin123` | 管理员密码（首次登录强制修改） |
-| `M365_DATA_DIR` | `~/.config/m365-copilot2api` | 数据目录（token、密钥、用量等集中存储；`manage.py` 内置为 `data/`） |
+| `M365_ADMIN_PASSWORD` | `admin123` | 管理员密码（首次登录强制修改；容器环境亦可用 `M365_ADMIN_PASSWORD_BOOTSTRAP_FILE`） |
+| `M365_DATA_DIR` | `~/.config/m365-copilot2api` | 数据目录（token、密钥、用量等集中存储；`manage.py` 内置为 `data/`，Docker 内置为 `/data`） |
 | `M365_CONFIG` | `~/.config/m365-copilot2api/accounts.json` | 账号配置文件路径 |
-| `M365_SESSION_TTL_MINUTES` | `120` | 会话绑定存活时间（分钟），过期从 `sessions.json` 清除 |
-| `M365_CONTEXT_TTL_MINUTES` | `120` | 上下文指纹复用窗口（分钟） |
-| `M365_CONTEXT_SIMILARITY` | `0.6` | 上下文相似度复用阈值（0~1，Jaccard 相似度） |
-| `M365_LOG_LEVEL` | `info` | 日志级别 |
-| `M365_ACCOUNT_DEFAULT_CONCURRENCY` | `8` | 每个账号同时进行的上游调用上限；其余账号仍可继续接收请求 |
-| `M365_PUBLIC_IDENTITY_POLICY` | `false` | 公开身份策略总开关；仅在微软反代渠道显式设为 `true` 时启用身份预设及正文、推理、引用和流式清洗 |
+| `M365_SESSION_TTL_MINUTES` | `120` | 会话绑定存活时间（分钟），设为 `0` 时同步禁用 `convCache` 进入无状态模式 |
+| `M365_CONTEXT_TTL_MINUTES` | `120` | 上下文指纹复用窗口（分钟），设为 `0` 时禁用复用 |
+| `M365_CONTEXT_SIMILARITY` | `0.6` | 上下文相似度复用阈值（0~1，Jaccard 相似度；设 `1.0` 可禁止模糊匹配） |
+| `M365_LOG_LEVEL` | `info` | 日志级别（`silent` / `error` / `warn` / `info` / `debug`） |
+| `M365_ACCOUNT_CONCURRENCY_LIMIT` / `M365_ACCOUNT_DEFAULT_CONCURRENCY` | `8` | 每个账号同时进行的上游调用上限；其余账号仍可继续接收请求 |
+| `M365_PUBLIC_IDENTITY_POLICY` | `false` | 公开身份策略总开关；设 `true` 时启用身份预设及推理/正文全面脱敏（引用标记与实体标签清洗始终开启） |
+| `M365_FORCE_IPV4` | 空 | 设为 `1` / `true` 强制使用 IPv4 访问微软端点（适合无 IPv6 路由的 VPS） |
+| `M365_STRICT_MODEL` | `false` | 设为 `true` / `1` 时严格拒绝未在目录或映射中登记的模型 ID |
 
 ### 自动清理
 
@@ -207,17 +271,22 @@ python manage.py stop     # 停止服务
 | `M365_CLEANUP_KEEP_N` | `5` | `keep_n` 模式的保留量 |
 | `M365_CLEANUP_MAX_AGE_HOURS` | `24` | `max_age` 模式的时限 |
 
-### 工具与推理
+### 工具、推理与冷却容灾
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `M365_TOOL_PLANNING_MODE` | `router` | 工具规划模式：`router`（网关路由规划）/ `native`（云端原生规划） |
-| `M365_MAX_TOOL_CALLS_PER_TURN` | `1` | 单轮最多并行工具调用数（有副作用操作自动降为串行） |
-| `M365_MAX_TOOL_ROUNDS` | `16` | 单次请求最大工具轮次 |
-| `M365_CONTEXT_WINDOW` | `128000` | 上下文窗口 |
+| `M365_TOOL_PLANNING_MODE` | `router` | 工具规划模式：`router`（网关紧凑路由规划）/ `native`（云端原生规划） |
+| `M365_MAX_TOOL_CALLS_PER_TURN` | `32`（未设置时读控制台配置） | 单轮最多并行工具调用数（1–64；有副作用操作自动降为串行；Agent 建议 4） |
+| `M365_MAX_TOOL_ROUNDS` | `512` | 单次请求最大工具轮次（1–512） |
+| `M365_TOOL_RESULT_LIMIT` | `40000` | 单次工具返回结果注入上限（字节，防止大文件或命令输出被过度截断） |
+| `M365_CONTEXT_WINDOW` | `128000` | 上下文窗口（建议 `128000`–`512000`，实测 `1M` 会触发上游 WebSocket 秒断） |
 | `M365_MAX_OUTPUT_TOKENS` | `16384` | 最大输出 Token |
-| `M365_CHAT_TIMEOUT_SECONDS` | `120` | 聊天超时（秒） |
+| `M365_CHAT_TIMEOUT_SECONDS` | `120` | 聊天超时（秒；深度推理或长链路 Agent 建议 `300`） |
+| `M365_FIRST_TOKEN_TIMEOUT_SECONDS` | `40` | 首字超时（秒，15–600；超时自动触发单次容灾切号重试） |
 | `M365_IMAGE_TIMEOUT_SECONDS` | `150` | 图片处理超时（秒） |
+| `M365_RATE_LIMIT_COOLDOWN_SECONDS` | `30` | 通用 429 限流冷却时间（秒，5–3600） |
+| `M365_TRANSIENT_THROTTLED_COOLDOWN_SECONDS` | `15` | 瞬时网络/WS 抖动冷却时间（秒，5–600） |
+| `M365_DAILY_LIMIT_COOLDOWN_HOURS` | `12` | 每日聊天限额冷却时间（小时，1–48，到期自动释放） |
 
 ### 代理池与认证
 
@@ -250,7 +319,7 @@ curl http://127.0.0.1:4141/v1/chat/completions \
   -H "Authorization: Bearer YOUR_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "gpt-5.6-sol",
+    "model": "gpt-5.6-reasoning",
     "messages": [{"role": "user", "content": "你好"}]
   }'
 ```
@@ -262,7 +331,7 @@ curl http://127.0.0.1:4141/v1/chat/completions \
   -H "Authorization: Bearer YOUR_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "gpt-5.6-sol",
+    "model": "gpt-5.6-reasoning",
     "messages": [{"role": "user", "content": "1+1=?"}],
     "stream": true
   }'
@@ -277,7 +346,7 @@ curl http://127.0.0.1:4141/v1/chat/completions \
   -H "Authorization: Bearer YOUR_API_KEY" \
   -H "Content-Type: application/json" \
   -H "X-M365-Session-Id: my-project-session" \
-  -d '{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"继续我们刚才的讨论"}]}'
+  -d '{"model":"gpt-5.6-reasoning","messages":[{"role":"user","content":"继续我们刚才的讨论"}]}'
 ```
 
 ### 多模态图片输入（OpenAI 格式）
@@ -290,7 +359,7 @@ curl http://127.0.0.1:4141/v1/chat/completions \
   -H "Authorization: Bearer YOUR_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "gpt-5.6-sol",
+    "model": "gpt-5.6-reasoning",
     "messages": [{
       "role": "user",
       "content": [
@@ -310,7 +379,7 @@ curl http://127.0.0.1:4141/v1/messages \
   -H "x-api-key: YOUR_API_KEY" \
   -H "anthropic-version: 2023-06-01" \
   -H "Content-Type: application/json" \
-  -d '{"model":"gpt-5.6-sol","max_tokens":1024,"messages":[{"role":"user","content":"你好"}]}'
+  -d '{"model":"gpt-5.6-reasoning","max_tokens":1024,"messages":[{"role":"user","content":"你好"}]}'
 ```
 
 上游返回的推理内容（ChainOfThought）会映射为 Anthropic `thinking` block，Claude Code 中可正常显示与使用。
@@ -323,7 +392,7 @@ curl http://127.0.0.1:4141/v1/messages \
 {
   "env": {
     "ANTHROPIC_BASE_URL": "http://127.0.0.1:4141",
-    "ANTHROPIC_MODEL": "gpt-5.6-sol",
+    "ANTHROPIC_MODEL": "gpt-5.6-reasoning",
     "ANTHROPIC_API_KEY": "m365_你的密钥"
   }
 }
@@ -385,7 +454,10 @@ curl http://127.0.0.1:4141/v1/messages \
 | `/v1/chat/completions` | POST | 聊天补全（流式 / 工具调用） |
 | `/v1/responses` | POST | OpenAI Responses 协议 |
 | `/v1/messages` | POST | Anthropic Messages（需 `x-api-key` + `anthropic-version`） |
-| `/v1/images/generations` | POST | 图像生成 |
+| `/v1/images/generations` | POST | 同步图像生成 |
+| `/v1/images/edits` | POST | 图像编辑 |
+| `/v1/images/tasks` | POST | 创建异步图像生成任务（规避反代超时） |
+| `/v1/images/tasks/{id}` | GET | 查询异步图像任务状态与结果 |
 | `/v1/sessions` | GET / POST | 查询会话绑定 / 按 `session_id` 查询或创建 |
 | `/v1/sessions/{id}` | DELETE | 解除会话绑定 |
 
@@ -395,17 +467,18 @@ curl http://127.0.0.1:4141/v1/messages \
 |------|------|
 | `/api/admin/login` · `/logout` · `/session` | 管理端登录态 |
 | `/api/admin/change-password` | 修改管理员密码（首次登录强制） |
-| `/api/admin/keys` | API Key 管理（创建 / 撤销 / 回读） |
-| `/api/admin/models` · `/models/test` | 模型目录 / 单模型连通测试（不依赖明文 Key） |
+| `/api/admin/keys` | API Key 管理（创建 / 列表 / 撤销） |
+| `/api/admin/models` · `/models/test` · `/models/sync` | 模型目录 / 单模型连通测试 / 模型同步 |
 | `/api/admin/settings` | 运行时设置查看与修改 |
 | `/api/admin/proxy-pool` | 代理池管理 |
-| `/api/accounts` · `/refresh` · `/delete` | 账号管理 |
+| `/api/metrics` | 网关 SLA 与请求健康指标 |
+| `/api/accounts` · `/refresh` · `/clear-cooldown` · `/delete` | 账号管理与手动清除冷却 |
 | `/api/auth/start` · `status` · `callback` | PKCE 授权流程 |
 | `/api/conversations` · `/api/m365/conversations` | 本地 / 云端对话列表、删除、清理、白名单 |
 | `/api/stats` · `/stats/reset` | 缓存命中统计 |
 | `/api/usage` · `/usage/logs` | 用量统计仪表盘与明细 |
 | `/api/chat` · `/chat/stream` | 控制台内即时对话 |
-| `/api/health` · `/api/version` | 健康检查 / 版本 |
+| `/api/health` · `/api/version` | 健康检查 / 版本与构建 Commit |
 
 ## 测试
 
@@ -432,7 +505,8 @@ M365-Copilot2API/
 │   ├── auth/              # OAuth / PKCE
 │   ├── mcp/               # MCP 工具网关（SSE / JSON-RPC）
 │   └── outbound/          # HTTP 代理池
-├── web/                   # 管理控制台（纯 HTML / JS 单页）
+├── webapp/                # 管理控制台前端源码（React + Vite，构建产物嵌入 internal/web/web/webapp）
+├── .github/workflows/     # CI 测试、Release 打包与 Docker GHCR 多架构镜像构建
 ├── scripts/               # 运维脚本
 │   ├── e2e_test.py        # 端到端测试
 │   ├── chathub_probe.py   # ChatHub 协议探针
@@ -450,7 +524,7 @@ M365-Copilot2API/
 
 - **默认仅监听内网**：直接运行二进制默认 `M365_LISTEN=127.0.0.1:4141`；对外提供服务务必通过 TLS 终泄反向代理（Nginx / Caddy），并为 SSE 与 WebSocket 开启长连接与 `proxy_buffering off`。
 - **首次登录强制改密**：使用默认密码或引导密码完成首次登录后必须修改管理员密码。
-- **密钥最小暴露**：API Key 控制台创建后即可回读，请妥善保护控制台访问权限。
+- **密钥最小暴露**：API Key 仅在创建时返回一次明文，落盘仅保存前缀与 SHA-256 哈希；请妥善保管已生成密钥与控制台访问权限。
 - **数据落盘权限**：账号凭据、Token 缓存、会话绑定、API Key 等数据文件以 `0600` 权限写入，数据目录建议 `0700`。请定期备份数据目录。
 
 ## 常见问题
@@ -471,9 +545,17 @@ M365-Copilot2API/
 
 网关默认按内容（上下文前缀 / 相似度）自动复用会话；当你希望在客户端侧显式控制会话与云端对话的对应关系时，携带 `X-M365-Session-Id` 请求头，网关直接绑定到该 ID（本地内容指纹不再参与优先级判定）。
 
-**Q5：对话出现串号 / 上下文错乱？**
+**Q5：对话出现串号 / 沙盒污染 / 上下文错乱？**
 
-会话绑定在到期后会自动清除。若本地缓存与云端不同步，可在控制台「对话」页手动删除该云端对话，网关会连同本地绑定一起清理重建。
+会话绑定在到期后会自动清除。若本地缓存与云端不同步，可在控制台「对话」页手动删除该云端对话，网关会连同本地绑定一起清理重建。如果使用多账号池或重度 Agent 工具链，建议直接配置 `M365_SESSION_TTL_MINUTES=0`、`M365_CONTEXT_TTL_MINUTES=0`、`M365_CONTEXT_SIMILARITY=1.0`、`M365_CLEANUP_MODE=after_response` 启用完全无状态模式。
+
+**Q6：某个账号触发「每日聊天限额」怎么办？**
+
+网关会自动捕获上游的每日限额提示，将该账号置入多小时冷却（默认 `12` 小时，可在控制台「设置」页调整 `1–48` 小时），并立即无感切换到账号池中的下一个可用账号继续完成请求；冷却到期后账号会自动恢复可用，也可在控制台「账号」页手动清除冷却。
+
+**Q7：上下文窗口（`contextWindow`）设多大合适？**
+
+默认 `128000`（128K）。经 `gpt-5.6-reasoning` 头/中/尾埋针实测，`256000`（256K）和 `512000`（512K）均可稳定无损通过；但 `1050000`（1M，约 4.9 MB WebSocket 帧）会触发微软上游秒断。日常推荐 `128000`–`512000`。
 
 ## 贡献指南
 
