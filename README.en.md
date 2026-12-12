@@ -72,7 +72,7 @@ The project ships with a complete web admin console covering account authorizati
 | Usage & SLA metrics | Aggregated by key / account / model / endpoint (`usage.jsonl`), plus `/api/metrics` SLA endpoint |
 | Cache-hit statistics | Hit-rate and token-savings dashboard |
 | Multimodal input | Supports image attachments (base64 data URL / https URL), with automatic M365 upload and message-annotation injection |
-| Image generation | `/v1/images/generations`, `/v1/images/edits`, and async `/v1/images/tasks` (bypasses proxy timeouts with per-account failover) |
+| Image generation | `/v1/images/generations`, `/v1/images/edits`, and async `/v1/images/tasks` (disabled by default to fail fast with an unsupported message without burning upstream calls; opt in via `M365_ENABLE_IMAGE_GENERATION=true`) |
 | Web console | Modernized React console (light/dark theme toggle, live version/commit display) for managing account cooldowns, keys, proxy pool, models, conversations, and logs |
 
 ## Recent Core Fixes & Hardening (Fork Enhancements)
@@ -293,6 +293,7 @@ Cloud conversations are treated as "cache entries": a session hit automatically 
 | `M365_CHAT_TIMEOUT_SECONDS` | `120` | Chat timeout in seconds (`300` recommended for deep reasoning / heavy Agents) |
 | `M365_FIRST_TOKEN_TIMEOUT_SECONDS` | `40` | First-token timeout in seconds (15–600; triggers failover retry on timeout) |
 | `M365_IMAGE_TIMEOUT_SECONDS` | `150` | Image-processing timeout (seconds) |
+| `M365_ENABLE_IMAGE_GENERATION` | `false` | Opt-in image-generation switch; disabled by default (`/v1/images/*` and image models return 400 unsupported immediately); set `true` if accounts have upstream image entitlement |
 | `M365_RATE_LIMIT_COOLDOWN_SECONDS` | `30` | General 429 rate-limit cooldown in seconds (5–3600) |
 | `M365_TRANSIENT_THROTTLED_COOLDOWN_SECONDS` | `15` | Transient network/WS error cooldown in seconds (5–600) |
 | `M365_DAILY_LIMIT_COOLDOWN_HOURS` | `12` | Daily chat limit cooldown in hours (1–48; auto-releases on expiry) |

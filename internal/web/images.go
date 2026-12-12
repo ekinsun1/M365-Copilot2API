@@ -14,6 +14,7 @@ import (
 	"m365-copilot2api/internal/outbound"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -39,6 +40,19 @@ type generatedImage struct {
 // account is retried on another tenant.
 var errImageNoResource = errors.New("upstream returned no image resource")
 
+const imageGenerationUnsupportedMsg = "image generation is not supported (当前不支持生图功能)"
+
+// imageGenerationEnabled is opt-in and disabled by default because standard
+// M365 Starter accounts lack upstream GraphicArt/Designer image entitlement.
+// When false, image endpoints fail fast without hitting upstream ChatHub.
+func imageGenerationEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("M365_ENABLE_IMAGE_GENERATION"))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
 type imageGenerationRequest struct {
 	Prompt         string               `json:"prompt"`
 	N              int                  `json:"n"`
@@ -51,16 +65,40 @@ type imageGenerationRequest struct {
 	Attachments    []chathub.Attachment `json:"attachments,omitempty"`
 }
 
-func (s *Server) imageGenerations(w http.ResponseWriter, r *http.Request) {
-	startedAt := time.Now()
+// imageModelRejectionMessage returns a user-facing error when a chat/responses/messages
+// request specifies an image-generation model.
+func imageModelRejectionMessage(model, endpoint string) (string, bool) {
+	if !isUnsupportedImageModel(model) {
+		return "", false
+	}
+	if !imageGenerationEnabled() {
+		return imageGenerationUnsupportedMsg, true
+	}
+	return "image model must use /v1/images/generations, not " + endpoint, true
+}
+
+func decodeImageGenerationRequest(w http.ResponseWriter, r *http.Request) (imageGenerationRequest, bool) {
 	if r.Method != http.MethodPost {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
-		return
+		return imageGenerationRequest{}, false
 	}
 	var b imageGenerationRequest
 	r.Body = http.MaxBytesReader(w, r.Body, maxImageEditRequestBytes)
 	if json.NewDecoder(r.Body).Decode(&b) != nil || strings.TrimSpace(b.Prompt) == "" {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "prompt is required")
+		return imageGenerationRequest{}, false
+	}
+	if !imageGenerationEnabled() {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", imageGenerationUnsupportedMsg)
+		return imageGenerationRequest{}, false
+	}
+	return b, true
+}
+
+func (s *Server) imageGenerations(w http.ResponseWriter, r *http.Request) {
+	startedAt := time.Now()
+	b, ok := decodeImageGenerationRequest(w, r)
+	if !ok {
 		return
 	}
 	if b.N <= 0 {
@@ -81,7 +119,7 @@ func (s *Server) imageGenerations(w http.ResponseWriter, r *http.Request) {
 	// Only the advertised image models may drive the Flux graphic-art pipeline;
 	// a chat model here would otherwise be silently accepted and embedded in
 	// the prompt (issue: images endpoint must honor the model).
-	if b.Model != "" && !isImageModel(b.Model) {
+	if b.Model != "" && !isImageModel(b.Model) && !isKnownImageModelID(b.Model) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "model "+b.Model+" does not support image generation; use flux-3 or flux-4")
 		return
 	}
@@ -170,7 +208,7 @@ func (s *Server) imageGenerations(w http.ResponseWriter, r *http.Request) {
 		}
 		triedAccounts[next.ID] = true
 		log.Printf("[image-gen] failover attempt=%d account=%s err=%v", attempt+1, next.ID, genErr)
-		if s.accountPool != nil {
+		if s.accountPool != nil && !errors.Is(genErr, errImageNoResource) {
 			s.accountPool.MarkFailure(acc.ID, genErr, s.getRateLimitCooldown())
 		}
 		acc = next

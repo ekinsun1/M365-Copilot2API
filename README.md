@@ -74,7 +74,7 @@ M365 Copilot2API 是一个用 Go 编写的自托管网关，把微软 365 Copilo
 | 用量与 SLA 统计 | 按 key / 账号 / 模型 / 端点聚合（`usage.jsonl`），并提供 `/api/metrics` SLA 指标 |
 | 缓存命中统计 | 命中率、节省 token 仪表盘 |
 | 多模态输入 | 支持图片等附件（base64 data URL / https URL），自动完成 M365 上传与消息注解注入 |
-| 图像生成 | `/v1/images/generations`、`/v1/images/edits` 与异步任务 `/v1/images/tasks`（绕过反代超时，支持按账号容灾） |
+| 图像生成 | `/v1/images/generations`、`/v1/images/edits` 与异步任务 `/v1/images/tasks`（默认关闭直接提示不支持生图，避免空耗上游；可通过 `M365_ENABLE_IMAGE_GENERATION=true` 按需开启） |
 | Web 控制台 | 现代化 React 控制台（亮/暗主题切换、实时版本/Commit 显示），一屏管理账号冷却、密钥、代理池、模型、对话与日志 |
 
 ## 近期核心修复与加固（Fork 增强）
@@ -295,6 +295,7 @@ services:
 | `M365_CHAT_TIMEOUT_SECONDS` | `120` | 聊天超时（秒；深度推理或长链路 Agent 建议 `300`） |
 | `M365_FIRST_TOKEN_TIMEOUT_SECONDS` | `40` | 首字超时（秒，15–600；超时自动触发单次容灾切号重试） |
 | `M365_IMAGE_TIMEOUT_SECONDS` | `150` | 图片处理超时（秒） |
+| `M365_ENABLE_IMAGE_GENERATION` | `false` | 生图开关；默认关闭（`/v1/images/*` 与生图模型直接返回 400 不支持生图），若账号具备上游生图权限可设为 `true` |
 | `M365_RATE_LIMIT_COOLDOWN_SECONDS` | `30` | 通用 429 限流冷却时间（秒，5–3600） |
 | `M365_TRANSIENT_THROTTLED_COOLDOWN_SECONDS` | `15` | 瞬时网络/WS 抖动冷却时间（秒，5–600） |
 | `M365_DAILY_LIMIT_COOLDOWN_HOURS` | `12` | 每日聊天限额冷却时间（小时，1–48，到期自动释放） |

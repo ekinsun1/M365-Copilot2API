@@ -338,6 +338,10 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 		writeResponsesError(w, 400, "invalid_request_error", err.Error())
 		return
 	}
+	if msg, rejected := imageModelRejectionMessage(body.Model, "responses"); rejected {
+		writeResponsesError(w, http.StatusBadRequest, "invalid_request_error", msg)
+		return
+	}
 	// Dual isolation: tenant\x00session so two keys never share history and
 	// within one tenant two explicit sessions (X-M365-Session-Id) cannot
 	// cross-read. Falls back to 8-char prefix display only for legacy callers
@@ -537,6 +541,10 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 	o, err := body.openAI()
 	if err != nil {
 		writeAnthropicError(w, 400, "invalid_request_error", err.Error())
+		return
+	}
+	if msg, rejected := imageModelRejectionMessage(body.Model, "messages"); rejected {
+		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", msg)
 		return
 	}
 	out, raw, status, err := s.runOpenAIAdapter(r, o)

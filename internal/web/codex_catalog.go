@@ -76,6 +76,26 @@ func isImageModel(model string) bool {
 	return false
 }
 
+func isKnownImageModelID(model string) bool {
+	switch strings.ToLower(strings.TrimSpace(model)) {
+	case "flux-3", "flux-4", "flux3", "flux4", "gpt-image-1", "gpt-image-2", "dall-e-2", "dall-e-3":
+		return true
+	}
+	return false
+}
+
+// isUnsupportedImageModel reports whether the caller targeted a known or
+// removed image-generation model (unless explicitly mapped via modelMappings).
+func isUnsupportedImageModel(model string) bool {
+	if isImageModel(model) {
+		return true
+	}
+	if _, mapped := configuredModelMapping(model, currentSettings().ModelMappings); mapped {
+		return false
+	}
+	return isKnownImageModelID(model)
+}
+
 // isKnownPublicModel reports whether the request model matches a built-in or
 // configured public model id (or a supported alias). Unknown ids are still
 // accepted for compatibility unless M365_STRICT_MODEL is enabled (issue #79).

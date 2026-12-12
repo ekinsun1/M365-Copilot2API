@@ -72,14 +72,8 @@ func loopbackBaseURL() string {
 }
 
 func (s *Server) createImageTask(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
-		return
-	}
-	var b imageGenerationRequest
-	r.Body = http.MaxBytesReader(w, r.Body, maxImageEditRequestBytes)
-	if json.NewDecoder(r.Body).Decode(&b) != nil || strings.TrimSpace(b.Prompt) == "" {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "prompt is required")
+	b, ok := decodeImageGenerationRequest(w, r)
+	if !ok {
 		return
 	}
 	auth := r.Header.Get("Authorization")

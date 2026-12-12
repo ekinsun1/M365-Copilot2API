@@ -2360,8 +2360,8 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	if body.Reasoning != nil && strings.TrimSpace(body.Reasoning.Effort) != "" {
 		effort = body.Reasoning.Effort
 	}
-	if isImageModel(body.Model) {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "image model must use /v1/images/generations, not chat completions")
+	if msg, rejected := imageModelRejectionMessage(body.Model, "chat completions"); rejected {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", msg)
 		return
 	}
 	if !isKnownPublicModel(body.Model) {
