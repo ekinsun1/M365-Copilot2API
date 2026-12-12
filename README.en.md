@@ -198,15 +198,25 @@ services:
       M365_API_KEYS: /data/api-keys.json
       M365_ADMIN_PASSWORD_FILE: /data/admin-password
       M365_ADMIN_PASSWORD_BOOTSTRAP_FILE: /run/secrets/m365_admin_password
-      # Recommended stateless anti-pollution settings (ideal for multi-account daily-limit failover):
+      M365_CHAT_TIMEOUT_SECONDS: "300"
+      M365_FIRST_TOKEN_TIMEOUT_SECONDS: "40"
+      M365_IMAGE_TIMEOUT_SECONDS: "150"
+      # Recommended production settings: enable identity/output sanitization, router mode, and disable built-in sandbox
+      M365_PUBLIC_IDENTITY_POLICY: "${M365_PUBLIC_IDENTITY_POLICY:-true}"
+      M365_TOOL_PLANNING_MODE: "router"
+      M365_DISABLE_CODE_INTERPRETER: "true"
+      M365_MAX_TOOL_CALLS_PER_TURN: "4"
+      # Set to 1 if the host has no working IPv6 route to Microsoft endpoints
+      M365_FORCE_IPV4: "${M365_FORCE_IPV4:-0}"
+      # Stateless anti-pollution mode (ideal for multi-account daily-limit failover)
       M365_SESSION_TTL_MINUTES: "0"
       M365_CONTEXT_TTL_MINUTES: "0"
       M365_CONTEXT_SIMILARITY: "1.0"
       M365_CLEANUP_MODE: "after_response"
       M365_AUTO_CLEANUP: "true"
-      M365_CHAT_TIMEOUT_SECONDS: "300"
-      M365_FIRST_TOKEN_TIMEOUT_SECONDS: "40"
-      M365_IMAGE_TIMEOUT_SECONDS: "150"
+      M365_AUTO_CLEANUP_INTERVAL_MINUTES: "10"
+      M365_AUTO_CLEANUP_MAX_AGE_HOURS: "1"
+      M365_AUTO_CLEANUP_KEEP_N: "20"
     volumes:
       - ./data:/data
       - ./secrets/m365_admin_password:/run/secrets/m365_admin_password:ro
@@ -274,6 +284,7 @@ Cloud conversations are treated as "cache entries": a session hit automatically 
 | Variable | Default | Description |
 |------|--------|------|
 | `M365_TOOL_PLANNING_MODE` | `router` | Tool planning mode: `router` (compact gateway routing) / `native` (cloud-native planning) |
+| `M365_DISABLE_CODE_INTERPRETER` | `false` | Set to `true` to globally disable upstream Code Interpreter / sandbox (strongly recommended for Agents) |
 | `M365_MAX_TOOL_CALLS_PER_TURN` | `32` (or console setting) | Max parallel tool calls per turn (1–64; mutating operations auto-serialize; `4` recommended for Agents) |
 | `M365_MAX_TOOL_ROUNDS` | `512` | Max tool rounds per request (1–512) |
 | `M365_TOOL_RESULT_LIMIT` | `40000` | Max bytes per tool result injected into the upstream prompt |
@@ -307,6 +318,38 @@ Cloud conversations are treated as "cache entries": a session hit automatically 
 | `M365_API_KEYS` | API key storage file |
 | `M365_USAGE_LOG` | Usage statistics log (default `{data_dir}/usage.jsonl`) |
 | `M365_DEBUG_LOG` | Debug log file (request / response metadata) |
+
+### Recommended Production Settings (Battle-Tested)
+
+Below is a verified stable configuration for multi-account pools, Agent tool calling, and `gpt-5.6-reasoning`, combining the `docker-compose.yml` above with the console "Settings" page:
+
+#### 1. Console "Settings" Recommended Values
+
+| Setting | Recommended | Notes |
+|------|--------|------|
+| **Context Window (`contextWindow`)** | **`512000`** (or `128000`–`256000`) | Needle-in-a-haystack tests on `gpt-5.6-reasoning` pass 3/3 at `256K` (~9.5s) and `512K` (~14.8s) with zero truncation; **never set to `1050000` (1M)**, as payloads near ~4.9 MB are dropped immediately by Microsoft's WebSocket edge. Use `128000`–`256000` for speed/quota balance or `512000` for large-context workloads |
+| **Max Output Tokens (`maxOutputTokens`)** | **`16384`** | Large enough for full code files without squeezing input budget |
+| **Tool Planning Mode (`toolPlanningMode`)** | **`router`** | Uses compact gateway routing so client tools coexist cleanly with `BingWebSearch` |
+| **Tool Calls Per Turn (`maxToolCallsPerTurn`)** | **`4`** | Preferably pinned via `M365_MAX_TOOL_CALLS_PER_TURN=4` to prevent excessive parallel write/exec calls |
+| **Max Tool Rounds (`maxToolRounds`)** | **`512`** | Supports long multi-step coding and debugging workflows |
+| **Max Conversation Messages (`maxConversationMessages`)** | **`600`** | Matches Microsoft's 600-turn per-conversation ceiling (not reached in stateless mode) |
+| **Chat / First-Token Timeout (`chatTimeoutSeconds` / `firstTokenTimeoutSeconds`)** | **`300`** / **`40`** | Accommodates deep reasoning; raise first-token timeout to `60` under heavy upstream load |
+| **Rate / Transient / Daily-Limit Cooldown** | **`30s` / `15s` / `12–24h`** | Daily chat limit cooldown defaults to `12` hours; set `18–24` hours with larger pools to minimize next-day probe failovers |
+| **Account Concurrency Limit (`accountConcurrencyLimit`)** | **`8`** | Max concurrent upstream calls per account |
+| **Scenario & License (`scenario` / `licenseType`)** | `OfficeWebIncludedCopilot` / `Starter` | Matches standard M365 included Copilot plans; adjust if using full paid Copilot licenses |
+| **Feature Flags** | Enable: `enableSystemPromptOverride`, `enableDesignerImageGen4o`, `enableSydneyReconnect`, `disableCodeInterpreter`<br>Disable: `enableMemoryV2`, `enableDeepWork`, `enableComputerUse`, `enableRealtimeVoice`, `enableCodeCanvas` | Prevents upstream experimental sandbox/canvas modes from interfering with tool routing and output format |
+| **Log Level (`logLevel`)** | `info` (or `silent` / `error` in steady state) | Use `info` while debugging; lower in production to reduce disk I/O |
+
+#### 2. Stateless Anti-Pollution & Aggressive Cleanup
+
+For heavy Agent workloads and seamless multi-account failover, keep stateless mode enabled in `docker-compose.yml`:
+- `M365_SESSION_TTL_MINUTES=0` + `M365_CONTEXT_TTL_MINUTES=0` + `M365_CONTEXT_SIMILARITY=1.0`: disables `convCache` and fuzzy matching so every request starts on a clean cloud conversation, eliminating sandbox carryover and ensuring seamless failover when an account hits its daily chat limit.
+- `M365_CLEANUP_MODE=after_response` + `M365_AUTO_CLEANUP=true` + `M365_AUTO_CLEANUP_INTERVAL_MINUTES=10` + `M365_AUTO_CLEANUP_MAX_AGE_HOURS=1` + `M365_AUTO_CLEANUP_KEEP_N=20`: aggressively reclaims ephemeral cloud threads created in stateless mode.
+
+#### 3. Reverse Proxy & Client Tips
+
+- **Reverse proxy (Nginx / OpenResty / Caddy)**: disable response buffering (`proxy_buffering off`) and set read/send timeouts to `>= 300s` so long reasoning SSE streams are not terminated early.
+- **Clients (CherryStudio / Telegram bridge, etc.)**: keep `10–20` history messages for everyday chat, and open a fresh thread per coding task to save context budget and daily reasoning quota.
 
 ## Usage examples
 

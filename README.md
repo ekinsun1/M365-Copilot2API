@@ -200,15 +200,25 @@ services:
       M365_API_KEYS: /data/api-keys.json
       M365_ADMIN_PASSWORD_FILE: /data/admin-password
       M365_ADMIN_PASSWORD_BOOTSTRAP_FILE: /run/secrets/m365_admin_password
-      # 推荐无状态防串话/防沙盒污染配置（配合多账号每日限额容灾切号）：
+      M365_CHAT_TIMEOUT_SECONDS: "300"
+      M365_FIRST_TOKEN_TIMEOUT_SECONDS: "40"
+      M365_IMAGE_TIMEOUT_SECONDS: "150"
+      # 推荐生产配置：开启身份与输出清洗、固定 router 模式并禁用内置沙盒劫持
+      M365_PUBLIC_IDENTITY_POLICY: "${M365_PUBLIC_IDENTITY_POLICY:-true}"
+      M365_TOOL_PLANNING_MODE: "router"
+      M365_DISABLE_CODE_INTERPRETER: "true"
+      M365_MAX_TOOL_CALLS_PER_TURN: "4"
+      # 无宿主机 IPv6 路由时设为 1
+      M365_FORCE_IPV4: "${M365_FORCE_IPV4:-0}"
+      # 完全无状态防串话/防沙盒污染（配合多账号每日限额容灾切号）
       M365_SESSION_TTL_MINUTES: "0"
       M365_CONTEXT_TTL_MINUTES: "0"
       M365_CONTEXT_SIMILARITY: "1.0"
       M365_CLEANUP_MODE: "after_response"
       M365_AUTO_CLEANUP: "true"
-      M365_CHAT_TIMEOUT_SECONDS: "300"
-      M365_FIRST_TOKEN_TIMEOUT_SECONDS: "40"
-      M365_IMAGE_TIMEOUT_SECONDS: "150"
+      M365_AUTO_CLEANUP_INTERVAL_MINUTES: "10"
+      M365_AUTO_CLEANUP_MAX_AGE_HOURS: "1"
+      M365_AUTO_CLEANUP_KEEP_N: "20"
     volumes:
       - ./data:/data
       - ./secrets/m365_admin_password:/run/secrets/m365_admin_password:ro
@@ -276,6 +286,7 @@ services:
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | `M365_TOOL_PLANNING_MODE` | `router` | 工具规划模式：`router`（网关紧凑路由规划）/ `native`（云端原生规划） |
+| `M365_DISABLE_CODE_INTERPRETER` | `false` | 设为 `true` 时全局禁用上游内置 Code Interpreter / 沙盒（Agent 场景强烈建议开启） |
 | `M365_MAX_TOOL_CALLS_PER_TURN` | `32`（未设置时读控制台配置） | 单轮最多并行工具调用数（1–64；有副作用操作自动降为串行；Agent 建议 4） |
 | `M365_MAX_TOOL_ROUNDS` | `512` | 单次请求最大工具轮次（1–512） |
 | `M365_TOOL_RESULT_LIMIT` | `40000` | 单次工具返回结果注入上限（字节，防止大文件或命令输出被过度截断） |
@@ -309,6 +320,38 @@ services:
 | `M365_API_KEYS` | API Key 存储文件 |
 | `M365_USAGE_LOG` | 用量统计日志（默认 `{data_dir}/usage.jsonl`） |
 | `M365_DEBUG_LOG` | 调试日志文件（请求 / 响应元数据） |
+
+### 推荐生产设置（已验证稳定方案）
+
+以下是一套面向多账号池 + Agent 工具调用 + `gpt-5.6-reasoning` 的现网稳定配置建议，可直接结合上方 `docker-compose.yml` 与控制台「设置」页使用：
+
+#### 1. 控制台「设置」页建议值
+
+| 设置项 | 建议值 | 说明 |
+|------|--------|------|
+| **上下文窗口 (`contextWindow`)** | **`512000`**（或 `128000`–`256000`） | 经 `gpt-5.6-reasoning` 头/中/尾埋针实测，`256K`（~9.5s）与 `512K`（~14.8s）均可全中无截断；**切勿设到 `1050000`（1M）**，超 ~4.9 MB 单帧会触发微软 WebSocket 秒断。日常兼顾速度与限额可用 `128000`–`256000`，大上下文刚需可设 `512000` |
+| **最大输出 (`maxOutputTokens`)** | **`16384`** | 足够生成完整工程代码文件，且不过度挤占输入预算 |
+| **工具规划模式 (`toolPlanningMode`)** | **`router`** | 走网关紧凑工具路由，支持本地工具与 `BingWebSearch` 在线检索共存 |
+| **每轮工具调用数 (`maxToolCallsPerTurn`)** | **`4`** | 建议通过环境变量 `M365_MAX_TOOL_CALLS_PER_TURN=4` 锁定，避免模型单轮并发过多写/执行工具 |
+| **最大工具轮次 (`maxToolRounds`)** | **`512`** | 满足长链路代码开发与多步排查 |
+| **对话消息上限 (`maxConversationMessages`)** | **`600`** | 对齐微软单会话 `600` 轮硬上限（无状态模式下不会撞上限） |
+| **聊天超时 / 首字超时 (`chatTimeoutSeconds` / `firstTokenTimeoutSeconds`)** | **`300`** / **`40`** | 适配深度推理慢思考；若高峰期首字偏慢可调至 `60` |
+| **限流 / 瞬时 / 每日限额冷却** | **`30` 秒 / `15` 秒 / `12`–`24` 小时** | 默认每日限额冷却 `12` 小时；若账号池充足且想减少次日探活开销，可调至 `18`–`24` 小时 |
+| **账号并发上限 (`accountConcurrencyLimit`)** | **`8`** | 单账号最大并发上游请求数 |
+| **场景与许可 (`scenario` / `licenseType`)** | `OfficeWebIncludedCopilot` / `Starter` | 对应标准 M365 订阅附带 Copilot；如有独立付费完整版许可证可按实际调整 |
+| **协议特性开关** | 建议开启：`enableSystemPromptOverride`、`enableDesignerImageGen4o`、`enableSydneyReconnect`、`disableCodeInterpreter`<br>建议关闭：`enableMemoryV2`、`enableDeepWork`、`enableComputerUse`、`enableRealtimeVoice`、`enableCodeCanvas` | 避免上游试验性沙盒/画布状态干扰网关工具路由与输出格式 |
+| **日志级别 (`logLevel`)** | `info`（稳定后可改 `silent` / `error`） | 排障期保留 `info`，长期运行可降低磁盘 I/O |
+
+#### 2. 无状态防串话与激进清理策略
+
+对于重度 Agent 工具调用或多账号自动切号场景，建议在 `docker-compose.yml` 中保持完全无状态模式：
+- `M365_SESSION_TTL_MINUTES=0` + `M365_CONTEXT_TTL_MINUTES=0` + `M365_CONTEXT_SIMILARITY=1.0`：自动禁用 `convCache` 与模糊匹配，每次请求新建干净云端会话，彻底避免旧会话沙盒状态串号，并确保单账号触发每日限额时可无缝切号续跑。
+- `M365_CLEANUP_MODE=after_response` + `M365_AUTO_CLEANUP=true` + `M365_AUTO_CLEANUP_INTERVAL_MINUTES=10` + `M365_AUTO_CLEANUP_MAX_AGE_HOURS=1` + `M365_AUTO_CLEANUP_KEEP_N=20`：及时回收无状态模式下产生的云端临时对话，避免账号内对话数量堆积。
+
+#### 3. 反向代理与客户端搭配建议
+
+- **反向代理（Nginx / OpenResty / Caddy）**：开启 `proxy_buffering off`，将读写超时设至 `>= 300s`，防止长思考 SSE 流被反代提前切断。
+- **客户端（CherryStudio / Telegram 桥等）**：日常问答携带历史消息 `10–20` 条即可；不同编程任务尽量新开会话，减少无效上下文和每日推理配额消耗。
 
 ## 使用示例
 
