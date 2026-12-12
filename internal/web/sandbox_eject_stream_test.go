@@ -81,18 +81,27 @@ func startMockChatHubServer(t *testing.T, handler func(turnIdx int, req mockChat
 
 					reply := handler(idx, rec)
 					if reply != "" {
-						updateFrame, _ := json.Marshal(map[string]any{
-							"type":   1,
-							"target": "update",
-							"arguments": []any{
-								map[string]any{
-									"messages": []any{
-										map[string]any{"author": "bot", "text": reply},
+						parts := strings.Split(reply, "\x00")
+						var cum strings.Builder
+						for _, part := range parts {
+							if part == "" {
+								continue
+							}
+							cum.WriteString(part)
+							updateFrame, _ := json.Marshal(map[string]any{
+								"type":   1,
+								"target": "update",
+								"arguments": []any{
+									map[string]any{
+										"messages": []any{
+											map[string]any{"author": "bot", "text": cum.String()},
+										},
 									},
 								},
-							},
-						})
-						_ = conn.WriteMessage(websocket.TextMessage, append(updateFrame, rs...))
+							})
+							_ = conn.WriteMessage(websocket.TextMessage, append(updateFrame, rs...))
+						}
+						reply = cum.String()
 					}
 					itemFrame, _ := json.Marshal(map[string]any{
 						"type": 2,
@@ -327,6 +336,156 @@ func TestStreamingSandboxEjectionFallbackStopsSecondPoisonAndAllowsCleanAnswer(t
 		}
 		if !strings.Contains(body, "response.failed") {
 			t.Fatalf("expected clean failure event instead of hallucination leak, got: %s", body)
+		}
+	})
+}
+
+func TestLateAndHistoricalSandboxDelusionProtection(t *testing.T) {
+	if !shouldEjectAnswer("当前这轮工具环境无法继续访问那台 Windows 工作区，所以不能进一步执行真实重启和 Telegram 冒烟测试。", true) {
+		t.Fatal("expected Chinese late Windows-workspace delusion to trigger ejection")
+	}
+	if !shouldEjectAnswer("This tool environment cannot access the Windows workspace anymore.", true) {
+		t.Fatal("expected English Windows-workspace delusion to trigger ejection")
+	}
+	if shouldEjectAnswer("脚本执行失败：无法访问 Windows 注册表项（权限不足）。", true) {
+		t.Fatal("legitimate Windows permission error triggered false sandbox ejection")
+	}
+
+	t.Run("historical_assistant_poison_scrubbed_before_prompt", func(t *testing.T) {
+		s, turns := newTestServerWithMockChat(t, func(turnIdx int, _ mockChatTurn) string {
+			if turnIdx == 0 {
+				return "NO_TOOL_NEEDED"
+			}
+			return "已完成检查。"
+		})
+		payload := map[string]any{
+			"model":  "gpt-5.6-reasoning",
+			"stream": false,
+			"tools": []any{
+				map[string]any{"type": "custom", "name": "exec", "description": "Run local command"},
+			},
+			"input": []any{
+				map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "继续配置 Muse"}}},
+				map[string]any{"type": "message", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": "目前无法继续修改你的 Windows 本机。我实际可访问的工作目录是 /mnt/data，目录为空。\n已确认接口 https://muse.jijj.de/v1/images/tasks 可用。"}}},
+				map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "继续验证"}}},
+			},
+		}
+		b, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(b)))
+		rec := httptest.NewRecorder()
+		s.responses(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if len(*turns) < 2 {
+			t.Fatalf("expected router+answer turns, got %d", len(*turns))
+		}
+		for i, tr := range *turns {
+			if strings.Contains(tr.PromptText, "我实际可访问的工作目录是 /mnt/data") {
+				t.Fatalf("turn %d leaked historical /mnt/data poison into prompt: %s", i, tr.PromptText)
+			}
+			if !strings.Contains(tr.PromptText, "https://muse.jijj.de/v1/images/tasks") {
+				t.Fatalf("turn %d lost legitimate non-sandbox context: %s", i, tr.PromptText)
+			}
+		}
+	})
+
+	t.Run("mid_answer_over_1024_bytes_caught_by_2048_gate", func(t *testing.T) {
+		s, turns := newTestServerWithMockChat(t, func(turnIdx int, _ mockChatTurn) string {
+			switch turnIdx {
+			case 0:
+				return "NO_TOOL_NEEDED"
+			case 1:
+				prefix := "## 当前结果\n\n" + strings.Repeat("已完成文件接入和语法检查的详细说明条目。\n", 26)
+				return prefix + "\n当前这轮工具环境无法继续访问那台 Windows 工作区，所以不能进一步执行真实重启。\n"
+			case 2:
+				return `CALL_TOOL: exec({"input":"Write-Output ok"})`
+			default:
+				return "unexpected turn"
+			}
+		})
+		payload := map[string]any{
+			"model":  "gpt-5.6-reasoning",
+			"stream": true,
+			"tools": []any{
+				map[string]any{"type": "custom", "name": "exec", "description": "Run local command"},
+			},
+			"input": "继续执行重启并验证",
+		}
+		b, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(b)))
+		rec := httptest.NewRecorder()
+		s.responses(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, "无法继续访问那台 Windows 工作区") {
+			t.Fatalf("1.3KB+ sandbox delusion leaked past gate: %s", body)
+		}
+		if !strings.Contains(body, `"type":"custom_tool_call"`) || !strings.Contains(body, "Write-Output ok") {
+			t.Fatalf("expected clean ejection to exec tool call, got: %s", body)
+		}
+		if len(*turns) != 3 {
+			t.Fatalf("expected 3 turns, got %d", len(*turns))
+		}
+	})
+
+	t.Run("late_sentence_after_2048_bytes_stripped_preserving_prefix", func(t *testing.T) {
+		longPrefix := "## 当前结果\n\n" + strings.Repeat("已完成代码接入并验证局部逻辑正常。\n", 45)
+		lateDelusion := "当前这轮工具环境无法继续访问那台 Windows 工作区，所以不能进一步执行真实重启和 Telegram 冒烟测试。\n"
+		trailingNote := "## 安全提醒\n\n请在完成联调后轮换 API Key。\n"
+		s, _ := newTestServerWithMockChat(t, func(turnIdx int, _ mockChatTurn) string {
+			if turnIdx == 0 {
+				return "NO_TOOL_NEEDED"
+			}
+			// Stream longPrefix (>2048B) first so gateOpen becomes true, then deliver the late delusion chunk.
+			return longPrefix + "\x00\n" + lateDelusion + "\x00\n" + trailingNote
+		})
+		payload := map[string]any{
+			"model":  "gpt-5.6-reasoning",
+			"stream": true,
+			"tools": []any{
+				map[string]any{"type": "custom", "name": "exec", "description": "Run local command"},
+			},
+			"input": "汇总本次处理状态",
+		}
+		b, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(b)))
+		rec := httptest.NewRecorder()
+		s.responses(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, "无法继续访问那台 Windows 工作区") {
+			t.Fatalf("late sandbox delusion sentence leaked past 2048B gate: %s", body)
+		}
+		if !strings.Contains(body, "已完成代码接入并验证局部逻辑正常") || !strings.Contains(body, "请在完成联调后轮换 API Key") {
+			t.Fatalf("expected valid prefix and trailing note preserved, got: %s", body)
+		}
+	})
+
+	t.Run("stream_filter_handles_mid_sentence_and_unbounded_chunks", func(t *testing.T) {
+		f := newLateSandboxStreamFilter(true)
+		chunks := []string{
+			"第一部分完成。",
+			"当前这轮工具环境",
+			"无法继续访问那台 Windows 工作区，",
+			"所以无法测试。\n",
+			"最后一步请轮换密钥",
+		}
+		var out strings.Builder
+		for _, ch := range chunks {
+			out.WriteString(f.Push(ch))
+		}
+		out.WriteString(f.Flush())
+		got := out.String()
+		if strings.Contains(got, "无法继续访问") || strings.Contains(got, "工具环境") {
+			t.Fatalf("split sandbox delusion leaked: %q", got)
+		}
+		if got != "第一部分完成。最后一步请轮换密钥" {
+			t.Fatalf("unexpected scrubbed output: %q", got)
 		}
 	})
 }

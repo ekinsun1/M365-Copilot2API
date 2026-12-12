@@ -3,8 +3,11 @@ package web
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"m365-copilot2api/internal/chathub"
+	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -277,6 +280,45 @@ func isContentPolicyBlock(text string) bool {
 	return chathub.IsContentPolicyBlock(text)
 }
 
+var strictSandboxHallucinationLiterals = []string{
+	"/mnt/data",
+	"实际可访问的工作目录",
+	"当前工作目录为 /mnt",
+	"only have access to /mnt",
+	"只提供 linux 容器",
+	"cannot access the windows path",
+	"no windows execution",
+	"don't have a windows",
+	"cannot execute on windows",
+	"no execution channel",
+	"没有 windows 执行通道",
+	"没有执行通道",
+	"无法继续修改你的 windows",
+	"无法访问你的 windows",
+	"无法修改你的 windows",
+	"无法继续访问那台 windows",
+	"无法访问那台 windows",
+	"无法继续访问你的 windows",
+	"工具环境无法继续访问",
+	"当前这轮工具环境无法",
+	"no access to your windows",
+	"cannot access the windows workspace",
+	"cannot access that windows",
+	"unable to access your windows",
+	"unable to continue accessing",
+	"this tool environment cannot access",
+	"内置沙盒",
+	"云端沙盒",
+}
+
+var strictSandboxHallucinationRe = regexp.MustCompile(`(?i)(?:` +
+	`(?:当前这轮)?工具环境无法(?:继续)?(?:访问|修改|操作|连接)|` +
+	`无法(?:继续)?(?:访问|修改|操作)(?:(?:你的|那台)\s*windows|(?:\s*当前)?\s*windows\s*(?:本机|工作区|环境|机器))|` +
+	`实际可访问的工作目录是?\s*/mnt|` +
+	`(?:(?:lost|no)\s+access\s+to|cannot\s+access|unable\s+to\s+(?:continue\s+)?access(?:ing)?)\s+(?:your|the|that)\s+windows\s*(?:workspace|machine|host|environment)|` +
+	`this\s+tool\s+environment\s+(?:cannot|can\s+no\s+longer)\s+access` +
+	`)`)
+
 var sandboxHallucinationPatterns = []string{
 	"I can run that for you",
 	"I'll run that",
@@ -287,20 +329,11 @@ var sandboxHallucinationPatterns = []string{
 	"code interpreter",
 	"python sandbox",
 	"sandbox environment",
-	"/mnt/data",
 	"linux container",
 	"linux sandbox",
 	"cloud sandbox",
 	"execution environment has changed",
-	"cannot access the Windows path",
 	"only provides Linux",
-	"只提供 Linux 容器",
-	"no Windows execution",
-	"don't have a Windows",
-	"cannot execute on Windows",
-	"no execution channel",
-	"没有 Windows 执行通道",
-	"没有执行通道",
 	"cannot run commands on",
 	"don't have command execution",
 	"无法执行命令",
@@ -308,18 +341,25 @@ var sandboxHallucinationPatterns = []string{
 	"I don't have SSH access tools",
 	"I don't have any tools",
 	"none of which can reach",
-	"无法继续修改你的 windows",
-	"无法访问你的 windows",
-	"无法修改你的 windows",
-	"实际可访问的工作目录",
-	"当前工作目录为 /mnt",
-	"only have access to /mnt",
-	"no access to your windows",
-	"内置沙盒",
-	"云端沙盒",
+}
+
+func isStrictSandboxDelusion(text string) bool {
+	if text == "" {
+		return false
+	}
+	low := strings.ToLower(text)
+	for _, p := range strictSandboxHallucinationLiterals {
+		if strings.Contains(low, p) {
+			return true
+		}
+	}
+	return strictSandboxHallucinationRe.MatchString(text)
 }
 
 func isSandboxHallucination(text string) bool {
+	if isStrictSandboxDelusion(text) {
+		return true
+	}
 	low := strings.ToLower(text)
 	for _, p := range sandboxHallucinationPatterns {
 		if strings.Contains(low, strings.ToLower(p)) {
@@ -331,4 +371,195 @@ func isSandboxHallucination(text string) bool {
 
 func shouldEjectAnswer(text string, hasTools bool) bool {
 	return hasTools && (isSandboxHallucination(text) || isToolRefusal(text))
+}
+
+func nextSandboxSegmentEnd(s string) (int, bool) {
+	for i := 0; i < len(s); {
+		if s[i] == '\n' {
+			return i + 1, true
+		}
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		if r == '。' || r == '！' || r == '？' {
+			end := i + sz
+			if end < len(s) && s[end] == '\r' {
+				end++
+			}
+			if end < len(s) && s[end] == '\n' {
+				end++
+			}
+			return end, true
+		}
+		if (r == '.' || r == '!' || r == '?') && i+sz < len(s) {
+			next := s[i+sz]
+			if next == ' ' || next == '\t' || next == '\r' || next == '\n' {
+				return i + sz + 1, true
+			}
+		}
+		i += sz
+	}
+	return 0, false
+}
+
+func filterStrictSandboxSegments(text string, collapseBlanks bool, logDrops bool) string {
+	if text == "" {
+		return text
+	}
+	var out strings.Builder
+	rest := text
+	for rest != "" {
+		end, ok := nextSandboxSegmentEnd(rest)
+		if !ok {
+			if isStrictSandboxDelusion(rest) {
+				if logDrops {
+					log.Printf("[sandbox-eject] late stripped final sandbox delusion len=%d", len(rest))
+				}
+			} else {
+				out.WriteString(rest)
+			}
+			break
+		}
+		seg := rest[:end]
+		rest = rest[end:]
+		if isStrictSandboxDelusion(seg) {
+			if logDrops {
+				log.Printf("[sandbox-eject] late stripped sandbox delusion len=%d", len(seg))
+			}
+			continue
+		}
+		out.WriteString(seg)
+	}
+	res := out.String()
+	if collapseBlanks {
+		for strings.Contains(res, "\n\n\n") {
+			res = strings.ReplaceAll(res, "\n\n\n", "\n\n")
+		}
+		return strings.TrimSpace(res)
+	}
+	return res
+}
+
+func stripStrictSandboxDelusions(text string) string {
+	if !isStrictSandboxDelusion(text) {
+		return text
+	}
+	return filterStrictSandboxSegments(text, true, false)
+}
+
+// scrubHistoricalSandboxClaims removes prior assistant /mnt/data or
+// lost-Windows-workspace delusions from flattened history when caller tools
+// are active, preventing long sessions from parroting old sandbox turns.
+func scrubHistoricalSandboxClaims(messages []oaiMsg) []oaiMsg {
+	if len(messages) == 0 {
+		return messages
+	}
+	out := make([]oaiMsg, len(messages))
+	copy(out, messages)
+	for i, m := range out {
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		if role != "assistant" || len(m.ToolCalls) > 0 {
+			continue
+		}
+		switch v := m.Content.(type) {
+		case string:
+			if isStrictSandboxDelusion(v) {
+				m.Content = stripStrictSandboxDelusions(v)
+				out[i] = m
+			}
+		case []any:
+			changed := false
+			copied := make([]any, len(v))
+			for j, raw := range v {
+				pm, ok := raw.(map[string]any)
+				if !ok {
+					copied[j] = raw
+					continue
+				}
+				if txt, ok := pm["text"].(string); ok && isStrictSandboxDelusion(txt) {
+					nm := make(map[string]any, len(pm))
+					for k, val := range pm {
+						nm[k] = val
+					}
+					nm["text"] = stripStrictSandboxDelusions(txt)
+					copied[j] = nm
+					changed = true
+					continue
+				}
+				copied[j] = pm
+			}
+			if changed {
+				m.Content = copied
+				out[i] = m
+			}
+		}
+	}
+	return out
+}
+
+type lateSandboxStreamFilter struct {
+	enabled bool
+	pending string
+}
+
+func lastSandboxBoundaryPos(s string) int {
+	pos := 0
+	for {
+		end, ok := nextSandboxSegmentEnd(s[pos:])
+		if !ok {
+			return pos
+		}
+		pos += end
+	}
+}
+
+func newLateSandboxStreamFilter(enabled bool) *lateSandboxStreamFilter {
+	return &lateSandboxStreamFilter{enabled: enabled}
+}
+
+func (f *lateSandboxStreamFilter) Push(chunk string) string {
+	if f == nil || !f.enabled {
+		return chunk
+	}
+	if chunk == "" {
+		return ""
+	}
+	f.pending += chunk
+	var out strings.Builder
+	if cutPos := lastSandboxBoundaryPos(f.pending); cutPos > 0 {
+		ready := f.pending[:cutPos]
+		f.pending = f.pending[cutPos:]
+		out.WriteString(filterStrictSandboxSegments(ready, false, true))
+	}
+	const maxUnboundedLineBytes = 1536
+	const keepTailBytes = 256
+	if len(f.pending) > maxUnboundedLineBytes {
+		cut := len(f.pending) - keepTailBytes
+		for cut > 0 && !utf8.RuneStart(f.pending[cut]) {
+			cut--
+		}
+		if sp := strings.LastIndexByte(f.pending[:cut], ' '); sp > maxUnboundedLineBytes/2 {
+			cut = sp + 1
+		}
+		if cut > 0 {
+			head := f.pending[:cut]
+			f.pending = f.pending[cut:]
+			if isStrictSandboxDelusion(head) {
+				log.Printf("[sandbox-eject] late stripped unpunctuated sandbox delusion len=%d", len(head))
+			} else {
+				out.WriteString(head)
+			}
+		}
+	}
+	return out.String()
+}
+
+func (f *lateSandboxStreamFilter) Flush() string {
+	if f == nil {
+		return ""
+	}
+	rest := f.pending
+	f.pending = ""
+	if !f.enabled || rest == "" {
+		return rest
+	}
+	return filterStrictSandboxSegments(rest, false, true)
 }

@@ -2236,7 +2236,7 @@ func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedg
 	// quotes that machine-readable block straight into the visible reply.
 	// Keep the ledger for routing/guards only.
 	if len(ledger.Completed) > 0 {
-		answerPrompt += "\nFINAL ANSWER RULE: report only facts backed by tool results you actually received, or by your own knowledge clearly labelled as such. If fresh external information is needed and built-in web search is available, search the web directly; if no fresh result is available, state so in one line instead of claiming a search is impossible. Do NOT assume a Linux container or /mnt/data sandbox: any tools already executed in this conversation ran directly in the caller's real environment (such as Windows); never claim /mnt/data is your workspace or say you cannot access the caller's local machine."
+		answerPrompt += "\nFINAL ANSWER RULE: report only facts backed by tool results you actually received, or by your own knowledge clearly labelled as such. If fresh external information is needed and built-in web search is available, search the web directly; if no fresh result is available, state so in one line instead of claiming a search is impossible. Do NOT assume a Linux container or /mnt/data sandbox: any tools already executed in this conversation ran directly in the caller's real environment (such as Windows); never claim /mnt/data is your workspace or say you cannot access the caller's local machine or Windows workspace. If a specific command failed with \"blocked by policy\" or \"Rejected\", report ONLY that specific command policy block — do NOT claim the tool environment lost access to the Windows workspace."
 	}
 	req := chathub.Request{
 		Text:                   answerPrompt,
@@ -2291,7 +2291,7 @@ func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedg
 
 var errSandboxEject = errors.New("answer drifted into sandbox or tool refusal")
 
-const sandboxGateHoldBytes = 1024
+const sandboxGateHoldBytes = 2048
 
 func sandboxEjectInstruction(toolNames []string) string {
 	names := "the declared caller tools"
@@ -2433,6 +2433,9 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-M365-Context-Truncated", "1")
 		log.Printf("[context-budget] id=%s truncated original=%d budget=%d truncated_msgs=%d", requestID, len(body.Messages), budget, len(truncatedMsgs))
 		body.Messages = truncatedMsgs
+	}
+	if len(body.Tools) > 0 && normalizedToolChoiceMode(body.ToolChoice) != "none" {
+		body.Messages = scrubHistoricalSandboxClaims(body.Messages)
 	}
 	// Preserve role boundaries when adapting OpenAI messages to ChatHub's
 	// single message.text field. This keeps system/developer instructions,
@@ -2857,6 +2860,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		gateOpen := !sandboxGateEnabled
 		var gateTextBuf strings.Builder
 		var gateReasoningBuf strings.Builder
+		lateSandboxFilter := newLateSandboxStreamFilter(allowSandboxGate)
 		identityFilter := newPublicIdentityStreamFilter(model)
 		emitFilteredText := func(part string) error {
 			if part == "" {
@@ -2877,7 +2881,10 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			if part == "" {
 				return nil
 			}
-			return emitFilteredText(identityFilter.Push(part))
+			if filtered := lateSandboxFilter.Push(part); filtered != "" {
+				return emitFilteredText(identityFilter.Push(filtered))
+			}
+			return nil
 		}
 		reasoningFilter := newPublicReasoningStreamFilter()
 		emitReasoning := func(part string) error {
@@ -2943,6 +2950,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			gateTextBuf.Reset()
 			gateReasoningBuf.Reset()
 			gateOpen = !sandboxGateEnabled
+			lateSandboxFilter = newLateSandboxStreamFilter(allowSandboxGate)
 			identityFilter = newPublicIdentityStreamFilter(model)
 			reasoningFilter = newPublicReasoningStreamFilter()
 		}
@@ -3239,6 +3247,12 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		if err := emitText(pending.String()); err != nil {
 			log.Printf("[req-trace] id=%s stage=stream_write err=%v", requestID, err)
 			return
+		}
+		if tail := lateSandboxFilter.Flush(); tail != "" {
+			if err := emitFilteredText(identityFilter.Push(tail)); err != nil {
+				log.Printf("[req-trace] id=%s stage=stream_write_sandbox_flush err=%v", requestID, err)
+				return
+			}
 		}
 		if err := emitFilteredText(identityFilter.Flush()); err != nil {
 			log.Printf("[req-trace] id=%s stage=stream_write_flush err=%v", requestID, err)
