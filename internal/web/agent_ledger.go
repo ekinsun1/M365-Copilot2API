@@ -35,12 +35,13 @@ type agentLedger struct {
 	ToolRounds          int                `json:"tool_rounds"`
 	RepeatedCall        bool               `json:"repeated_call"`
 	RepeatedFailure     bool               `json:"repeated_failure"`
+	LatestFailed        bool               `json:"latest_failed,omitempty"`
 	RepetitionSignature string             `json:"repetition_signature,omitempty"`
 	StuckLoop           bool               `json:"stuck_loop"`
 	Metering            []meteringSnapshot `json:"metering,omitempty"`
 }
 
-var failureSignal = regexp.MustCompile(`(?im)(exit\s*(code|status)?\s*[:=]?\s*[1-9]\d*|^\s*(error|failed|failure)(?:\s|:|$)|\bexplicit\s+error\b|exception|traceback|timed?\s*out|permission denied|not found|refused)`)
+var failureSignal = regexp.MustCompile(`(?im)(exit\s*(code|status)?\s*[:=]?\s*[1-9]\d*|^\s*(error|failed|failure)(?:\s|:|$)|\bscript failed\b|\b(?:reference|syntax|type)error\s*:|\bexplicit\s+error\b|exception|traceback|timed?\s*out|permission denied|not found|refused)`)
 var unsupportedSuccess = regexp.MustCompile(`(?i)\b(installed|created|written|executed|ran|started|deployed|deleted|verified|completed|succeeded|successful(?:ly)?)\b`)
 
 // toolResultPromptLimit caps one tool result when it is flattened into the
@@ -139,6 +140,9 @@ func buildAgentLedger(messages []oaiMsg) agentLedger {
 			}
 		}
 	}
+	if n := len(l.Completed); n > 0 && l.Completed[n-1].Failed {
+		l.LatestFailed = true
+	}
 	return l
 }
 func normalizeFailure(s string) string {
@@ -208,6 +212,8 @@ func (l agentLedger) RouterContext() string {
 	hint := "A completed call is already answered: reuse its result instead of calling it again with the same arguments, unless the user asks for fresh or different data. A new user message that needs a fresh lookup always warrants a new call."
 	if l.RepeatedFailure {
 		hint += " The same call failed repeatedly; change strategy instead of retrying unchanged."
+	} else if l.LatestFailed {
+		hint += " The latest tool call failed; fix any script, path, or syntax error using standard compatible primitives and emit CALL_TOOL rather than stopping with NO_TOOL_NEEDED or assuming /mnt/data."
 	}
 	return hint + "\nEVIDENCE_LEDGER: " + string(b)
 }

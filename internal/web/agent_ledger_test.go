@@ -132,3 +132,16 @@ func TestCompletionGuardRejectsUnsupportedSuccess(t *testing.T) {
 		t.Fatal("honest incomplete response rejected")
 	}
 }
+
+func TestAgentLedgerDetectsScriptErrorAndEmitsFixHint(t *testing.T) {
+	l := buildAgentLedger([]oaiMsg{
+		{Role: "assistant", ToolCalls: []map[string]any{{"id": "c1", "type": "custom", "function": map[string]any{"name": "exec", "arguments": `{"input":"new TextEncoder()"}`}}}},
+		{Role: "tool", ToolCallID: "c1", Content: "Script failed\nWall time 0.0 seconds\nOutput:\nScript error:\nReferenceError: TextEncoder is not defined"},
+	})
+	if !l.LatestFailed {
+		t.Fatalf("expected LatestFailed=true for JS ReferenceError script failure: %+v", l)
+	}
+	if ctx := l.RouterContext(); !strings.Contains(ctx, "NO_TOOL_NEEDED") || !strings.Contains(ctx, "CALL_TOOL") {
+		t.Fatalf("RouterContext missing failure recovery guidance: %s", ctx)
+	}
+}

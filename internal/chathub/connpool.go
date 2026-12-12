@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -43,10 +44,23 @@ func NewConnPool(dialer *websocket.Dialer, header http.Header) *ConnPool {
 
 func (p *ConnPool) key(oid, tid string) string { return oid + "|" + tid }
 
+func (p *ConnPool) keyForSandbox(oid, tid string, disableCodeInterpreter bool) string {
+	if disableCodeInterpreter {
+		return oid + "|" + tid + "|noci"
+	}
+	return p.key(oid, tid)
+}
+
+func (p *ConnPool) keyForWSURL(oid, tid, wsURL string) string {
+	if wsURL != "" && !strings.Contains(wsURL, "EnableCodeInterpreterConversion") {
+		return p.keyForSandbox(oid, tid, true)
+	}
+	return p.keyForSandbox(oid, tid, false)
+}
+
 func (p *ConnPool) Take(ctx context.Context, oid, tid string, wsURL string) (*websocket.Conn, bool, error) {
-	_ = wsURL
 	p.mu.Lock()
-	key := p.key(oid, tid)
+	key := p.keyForWSURL(oid, tid, wsURL)
 	conns := p.conns[key]
 	for i := len(conns) - 1; i >= 0; i-- {
 		pc := conns[i]
@@ -75,7 +89,7 @@ func (p *ConnPool) Warm(ctx context.Context, acc Account, wsURL string) bool {
 	if wsURL == "" {
 		return false
 	}
-	key := p.key(acc.OID, acc.TID)
+	key := p.keyForWSURL(acc.OID, acc.TID, wsURL)
 
 	p.mu.Lock()
 	if len(p.conns[key]) >= maxPoolPerKey {
@@ -122,7 +136,7 @@ func (p *ConnPool) Warm(ctx context.Context, acc Account, wsURL string) bool {
 }
 
 // Idle returns how many pooled, still-fresh connections this pool currently
-// holds for the account. Used by the keeper to refill only the real gap.
+// holds for the account across sandbox buckets.
 func (p *ConnPool) Idle(oid, tid string) int {
 	if p == nil {
 		return 0
@@ -131,7 +145,27 @@ func (p *ConnPool) Idle(oid, tid string) int {
 	defer p.mu.Unlock()
 	now := time.Now()
 	n := 0
-	for _, pc := range p.conns[p.key(oid, tid)] {
+	for _, key := range []string{p.keyForSandbox(oid, tid, false), p.keyForSandbox(oid, tid, true)} {
+		for _, pc := range p.conns[key] {
+			if now.Sub(pc.created) < 2*time.Minute && pc.handshook {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// IdleForSandbox returns pooled fresh connections matching the account's Code
+// Interpreter isolation mode so pool refills match actual request traffic.
+func (p *ConnPool) IdleForSandbox(oid, tid string, disableCodeInterpreter bool) int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	n := 0
+	for _, pc := range p.conns[p.keyForSandbox(oid, tid, disableCodeInterpreter)] {
 		if now.Sub(pc.created) < 2*time.Minute && pc.handshook {
 			n++
 		}

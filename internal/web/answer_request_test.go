@@ -52,8 +52,8 @@ func TestBuildAnswerRequestAddsCompletedRuleWithoutLeakingEvidenceLedger(t *test
 	if strings.Contains(req.Text, "EVIDENCE_LEDGER:") {
 		t.Fatalf("evidence ledger must not be duplicated into answer prompt: %s", req.Text)
 	}
-	if !strings.Contains(req.Text, "FINAL ANSWER RULE:") || !strings.Contains(req.Text, "search the web directly") {
-		t.Fatalf("answer prompt missing expected final answer rule: %s", req.Text)
+	if !strings.Contains(req.Text, "FINAL ANSWER RULE:") || !strings.Contains(req.Text, "search the web directly") || !strings.Contains(req.Text, "/mnt/data") {
+		t.Fatalf("answer prompt missing expected final answer / anti-sandbox rule: %s", req.Text)
 	}
 }
 

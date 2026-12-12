@@ -293,7 +293,19 @@ const (
 )
 
 // Variants mirrored from the verified browser / Python probe (image generation and retired experimental canvas flags omitted).
-const variants = "EnableMcpServerWidgets,feature.EnableMcpServerWidgets,feature.EnableLuForChatCIQ,feature.enableChatCIQPlugin,EnableRequestPlugins,feature.EnableSensitivityLabels,EnableUnsupportedUrlDetector,feature.IsCustomEngineCopilotEnabled,feature.enablechatpages,feature.turnOnDARecommendation,feature.IsStreamingModeInChatRequestEnabled,IncludeSourceAttributionsConcise,SkipPublishEmptyMessage,feature.EnableDeduplicatingSourceAttributions,Enable3PActionProgressMessages,feature.enableClientWebRtc,feature.EnableMeetingRecapOfSeriesMeetingWithCiq,feature.EnableReferencesListCompleteSignal,feature.StorageMessageSplitDisabled,feature.cwcallowedos,feature.disabledisallowedmsgs,feature.enableCitationsForSynthesisData,feature.EnableUpdatedUXForConfirmationDialog,feature.EnableClientFileURLSupportForOfficeWebPaidCopilot,feature.OfficeWebToHelix,feature.OfficeDesktopToHelix,feature.M365TeamsHubToHelix,feature.OwaHubToHelix,feature.MonarchHubToHelix,feature.Win32OutlookHubToHelix,feature.MacOutlookHubToHelix,Agt_bizchat_enableGpt5ForHelix,feature.EnableConversationShareApis,feature.IsCitationsReferencesOutputEnabled,feature.enableDeltaStreamingForReferences,feature.enableIncludeReferencesInDeltaResponse,feature.enablereferencesforagents,feature.EnableMergingPureDeltas,feature.EnableRemoveStreamingMode,feature.EnableCodeInterpreterConversion,agt_module_attr_enableReferencesForCodeInterpreter,agt_module_enableCodeInterpreterHallucinatedUrlFilter,SingletonEnvOn,cdxenablefccinmainline,EnableComposeWidget,feature.EnableContentApiandDocTypeHtmlInRichAnswers,cdxgrounding_api_v2_rich_web_answers_reference_bottom_force,cdxenablerenderforisocomp,feature.EnablePersonalization,feature.EnableBase64DataInMessageAnnotations,feature.EnableSkipEmittingMessageOnFlush,feature.EnableRemoveEmptySourceAttributions,agt_researcheragent_enableMemoryRead"
+const (
+	variantsCore            = "EnableMcpServerWidgets,feature.EnableMcpServerWidgets,feature.EnableLuForChatCIQ,feature.enableChatCIQPlugin,EnableRequestPlugins,feature.EnableSensitivityLabels,EnableUnsupportedUrlDetector,feature.IsCustomEngineCopilotEnabled,feature.enablechatpages,feature.turnOnDARecommendation,feature.IsStreamingModeInChatRequestEnabled,IncludeSourceAttributionsConcise,SkipPublishEmptyMessage,feature.EnableDeduplicatingSourceAttributions,Enable3PActionProgressMessages,feature.enableClientWebRtc,feature.EnableMeetingRecapOfSeriesMeetingWithCiq,feature.EnableReferencesListCompleteSignal,feature.StorageMessageSplitDisabled,feature.cwcallowedos,feature.disabledisallowedmsgs,feature.enableCitationsForSynthesisData,feature.EnableUpdatedUXForConfirmationDialog,feature.EnableClientFileURLSupportForOfficeWebPaidCopilot,feature.OfficeWebToHelix,feature.OfficeDesktopToHelix,feature.M365TeamsHubToHelix,feature.OwaHubToHelix,feature.MonarchHubToHelix,feature.Win32OutlookHubToHelix,feature.MacOutlookHubToHelix,Agt_bizchat_enableGpt5ForHelix,feature.EnableConversationShareApis,feature.IsCitationsReferencesOutputEnabled,feature.enableDeltaStreamingForReferences,feature.enableIncludeReferencesInDeltaResponse,feature.enablereferencesforagents,feature.EnableMergingPureDeltas,feature.EnableRemoveStreamingMode,"
+	variantsCodeInterpreter = "feature.EnableCodeInterpreterConversion,agt_module_attr_enableReferencesForCodeInterpreter,agt_module_enableCodeInterpreterHallucinatedUrlFilter,"
+	variantsTail            = "SingletonEnvOn,cdxenablefccinmainline,EnableComposeWidget,feature.EnableContentApiandDocTypeHtmlInRichAnswers,cdxgrounding_api_v2_rich_web_answers_reference_bottom_force,cdxenablerenderforisocomp,feature.EnablePersonalization,feature.EnableBase64DataInMessageAnnotations,feature.EnableSkipEmittingMessageOnFlush,feature.EnableRemoveEmptySourceAttributions,agt_researcheragent_enableMemoryRead"
+	variants                = variantsCore + variantsCodeInterpreter + variantsTail
+)
+
+func wsVariants(disableCodeInterpreter bool) string {
+	if disableCodeInterpreter {
+		return variantsCore + variantsTail
+	}
+	return variants
+}
 
 type Account struct {
 	AccessToken string
@@ -510,7 +522,8 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		}
 	}
 	requestID := uuid.NewString()
-	wsURL, err := BuildWSURLWithOptions(acc, req.SessionID, req.ConversationID, requestID, req.LicenseType, req.Scenario, req.DisableMemory)
+	disableCI := shouldDisableCodeInterpreter(req)
+	wsURL, err := BuildWSURLWithSettings(acc, req.SessionID, req.ConversationID, requestID, req.LicenseType, req.Scenario, req.DisableMemory, disableCI)
 	if err != nil {
 		return Result{}, err
 	}
@@ -545,7 +558,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 					warmReqID := uuid.NewString()
 					warmSID := uuid.NewString()
 					warmCID := uuid.NewString()
-					warmURL, _ := BuildWSURLWithOptions(acc, warmSID, warmCID, warmReqID, req.LicenseType, req.Scenario, false)
+					warmURL, _ := BuildWSURLWithSettings(acc, warmSID, warmCID, warmReqID, req.LicenseType, req.Scenario, false, disableCI)
 					c.Pool.Warm(warmCtx, acc, warmURL)
 				}()
 			}
@@ -614,7 +627,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 				warmReqID := uuid.NewString()
 				warmSID := uuid.NewString()
 				warmCID := uuid.NewString()
-				warmURL, _ := BuildWSURLWithOptions(acc, warmSID, warmCID, warmReqID, req.LicenseType, req.Scenario, req.DisableMemory)
+				warmURL, _ := BuildWSURLWithSettings(acc, warmSID, warmCID, warmReqID, req.LicenseType, req.Scenario, req.DisableMemory, disableCI)
 				c.Pool.Warm(warmCtx, acc, warmURL)
 			}()
 		}
@@ -1248,10 +1261,14 @@ func finalizeText(streamedText, final string, skipped int, emit func(string) err
 }
 
 func BuildWSURL(acc Account, sessionID, conversationID, requestID, licenseType, scenario string) (string, error) {
-	return BuildWSURLWithOptions(acc, sessionID, conversationID, requestID, licenseType, scenario, false)
+	return BuildWSURLWithSettings(acc, sessionID, conversationID, requestID, licenseType, scenario, false, false)
 }
 
 func BuildWSURLWithOptions(acc Account, sessionID, conversationID, requestID, licenseType, scenario string, disableMemory bool) (string, error) {
+	return BuildWSURLWithSettings(acc, sessionID, conversationID, requestID, licenseType, scenario, disableMemory, false)
+}
+
+func BuildWSURLWithSettings(acc Account, sessionID, conversationID, requestID, licenseType, scenario string, disableMemory, disableCodeInterpreter bool) (string, error) {
 	q := url.Values{}
 	q.Set("chatsessionid", requestID)
 	q.Set("clientrequestid", requestID)
@@ -1259,7 +1276,7 @@ func BuildWSURLWithOptions(acc Account, sessionID, conversationID, requestID, li
 	q.Set("X-SessionId", sessionID)
 	q.Set("ConversationId", conversationID)
 	q.Set("access_token", acc.AccessToken)
-	q.Set("variants", variants)
+	q.Set("variants", wsVariants(disableCodeInterpreter))
 	// source must keep quotes like the browser probe
 	q.Set("source", `"officeweb"`)
 	q.Set("product", "Office")
@@ -1595,7 +1612,12 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 	}
 	allowedMessageTypes := []string{
 		"Chat", "Suggestion", "InternalSearchQuery", "Disengaged",
-		"InternalLoaderMessage", "Progress", "GeneratedCode",
+		"InternalLoaderMessage", "Progress",
+	}
+	if !disableCI {
+		allowedMessageTypes = append(allowedMessageTypes, "GeneratedCode")
+	}
+	allowedMessageTypes = append(allowedMessageTypes,
 		"RenderCardRequest", "AdsQuery", "SemanticSerp",
 		"GenerateContentQuery",
 		"SearchQuery",
@@ -1605,7 +1627,7 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 		"ResumeUserInputRequest", "TriggerUserInputRequest",
 		"EscapeHatch", "TriggerPluginAuth", "ResumePluginAuth",
 		"SideBySide", "ReferencesListComplete", "SwitchRespondingEndpoint",
-	}
+	)
 	chat := map[string]any{
 		"arguments": []any{
 			map[string]any{

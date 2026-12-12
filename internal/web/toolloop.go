@@ -256,10 +256,12 @@ var toolRefusalPatterns = []string{
 	"not available in this session",
 	"工具不可用",
 	"工具未暴露",
+	"没有可用的工具",
+	"无法调用本地工具",
 }
 
 func isToolRefusal(text string) bool {
-	if len(text) >= 200 {
+	if len(text) >= 1200 {
 		return false
 	}
 	low := strings.ToLower(text)
@@ -306,6 +308,15 @@ var sandboxHallucinationPatterns = []string{
 	"I don't have SSH access tools",
 	"I don't have any tools",
 	"none of which can reach",
+	"无法继续修改你的 windows",
+	"无法访问你的 windows",
+	"无法修改你的 windows",
+	"实际可访问的工作目录",
+	"当前工作目录为 /mnt",
+	"only have access to /mnt",
+	"no access to your windows",
+	"内置沙盒",
+	"云端沙盒",
 }
 
 func isSandboxHallucination(text string) bool {
@@ -316,4 +327,8 @@ func isSandboxHallucination(text string) bool {
 		}
 	}
 	return false
+}
+
+func shouldEjectAnswer(text string, hasTools bool) bool {
+	return hasTools && (isSandboxHallucination(text) || isToolRefusal(text))
 }

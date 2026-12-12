@@ -85,6 +85,30 @@ func TestChatPayloadDisablesSandboxOnToolAndRouterTurns(t *testing.T) {
 		FeatureFlags: flags,
 	})
 
+	for _, disabled := range []bool{true, false} {
+		arg := extractChatArg(t, chatPayload(Request{Text: "hello", DisableCodeInterpreter: disabled, FeatureFlags: flags}, "req-amt", true))
+		allowed := strings.Join(toStringSlice(t, arg["allowedMessageTypes"]), ",")
+		hasGenCode := strings.Contains(allowed, "GeneratedCode")
+		if disabled && hasGenCode {
+			t.Fatalf("expected GeneratedCode omitted from allowedMessageTypes when DisableCodeInterpreter=true: %s", allowed)
+		}
+		if !disabled && !hasGenCode {
+			t.Fatalf("expected GeneratedCode present when DisableCodeInterpreter=false: %s", allowed)
+		}
+		ws, err := BuildWSURLWithSettings(Account{AccessToken: "tok", OID: "oid", TID: "tid"}, "sid", "cid", "rid", "Starter", "OfficeWebIncludedCopilot", false, disabled)
+		if err != nil {
+			t.Fatalf("BuildWSURLWithSettings error: %v", err)
+		}
+		for _, ciVar := range []string{"EnableCodeInterpreterConversion", "agt_module_attr_enableReferencesForCodeInterpreter", "agt_module_enableCodeInterpreterHallucinatedUrlFilter"} {
+			if disabled && strings.Contains(ws, ciVar) {
+				t.Fatalf("WS URL leaked CodeInterpreter variant %q when disabled: %s", ciVar, ws)
+			}
+			if !disabled && !strings.Contains(ws, ciVar) {
+				t.Fatalf("WS URL missing CodeInterpreter variant %q when enabled: %s", ciVar, ws)
+			}
+		}
+	}
+
 	normalArg := extractChatArg(t, chatPayload(Request{Text: "hello", FeatureFlags: flags}, "req-2", true))
 	normalOpts := strings.Join(toStringSlice(t, normalArg["optionsSets"]), ",")
 	for _, expected := range []string{"cwc_code_interpreter", "enable_system_prompt_override", "enable_sydney_reconnect"} {

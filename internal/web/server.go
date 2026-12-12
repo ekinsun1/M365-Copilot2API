@@ -91,7 +91,7 @@ func (s *Server) markAccountResult(accountID string, err error) {
 		return
 	}
 	if err != nil {
-		if errors.Is(err, errRouterProseAbort) {
+		if errors.Is(err, errRouterProseAbort) || errors.Is(err, errSandboxEject) {
 			s.accountPool.MarkSuccess(accountID)
 			return
 		}
@@ -307,7 +307,7 @@ func (s *Server) PreheatPool() {
 				reqID := uuid.NewString()
 				sid := uuid.NewString()
 				cid := uuid.NewString()
-				wsURL, err := chathub.BuildWSURL(chathub.Account{AccessToken: a.AccessToken, OID: a.OID, TID: a.TID}, sid, cid, reqID, cfg.LicenseType, cfg.Scenario)
+				wsURL, err := chathub.BuildWSURLWithSettings(chathub.Account{AccessToken: a.AccessToken, OID: a.OID, TID: a.TID}, sid, cid, reqID, cfg.LicenseType, cfg.Scenario, false, cfg.DisableCodeInterpreter)
 				if err != nil {
 					return
 				}
@@ -404,7 +404,7 @@ func (s *Server) keepPoolWarm() {
 			go func(a auth.AccountToken, cl *chathub.Client) {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
-				wsURL, err := chathub.BuildWSURL(chathub.Account{AccessToken: a.AccessToken, OID: a.OID, TID: a.TID}, uuid.NewString(), uuid.NewString(), uuid.NewString(), cfg.LicenseType, cfg.Scenario)
+				wsURL, err := chathub.BuildWSURLWithSettings(chathub.Account{AccessToken: a.AccessToken, OID: a.OID, TID: a.TID}, uuid.NewString(), uuid.NewString(), uuid.NewString(), cfg.LicenseType, cfg.Scenario, false, cfg.DisableCodeInterpreter)
 				if err != nil {
 					return
 				}
@@ -468,7 +468,7 @@ func (s *Server) poolRefillNeed(acc auth.AccountToken) int {
 	if client == nil || client.Pool == nil {
 		return 0
 	}
-	have := client.Pool.Idle(acc.OID, acc.TID)
+	have := client.Pool.IdleForSandbox(acc.OID, acc.TID, s.settings.get().DisableCodeInterpreter)
 	want := chathub.MaxPoolPerKey
 	need := want - have
 	if need < 0 {
@@ -2236,7 +2236,7 @@ func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedg
 	// quotes that machine-readable block straight into the visible reply.
 	// Keep the ledger for routing/guards only.
 	if len(ledger.Completed) > 0 {
-		answerPrompt += "\nFINAL ANSWER RULE: report only facts backed by tool results you actually received, or by your own knowledge clearly labelled as such. If fresh external information is needed and built-in web search is available, search the web directly; if no fresh result is available, state so in one line instead of claiming a search is impossible."
+		answerPrompt += "\nFINAL ANSWER RULE: report only facts backed by tool results you actually received, or by your own knowledge clearly labelled as such. If fresh external information is needed and built-in web search is available, search the web directly; if no fresh result is available, state so in one line instead of claiming a search is impossible. Do NOT assume a Linux container or /mnt/data sandbox: any tools already executed in this conversation ran directly in the caller's real environment (such as Windows); never claim /mnt/data is your workspace or say you cannot access the caller's local machine."
 	}
 	req := chathub.Request{
 		Text:                   answerPrompt,
@@ -2289,7 +2289,66 @@ func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedg
 	return req
 }
 
-func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
+var errSandboxEject = errors.New("answer drifted into sandbox or tool refusal")
+
+const sandboxGateHoldBytes = 1024
+
+func sandboxEjectInstruction(toolNames []string) string {
+	names := "the declared caller tools"
+	if len(toolNames) > 0 {
+		names = strings.Join(toolNames, ", ")
+	}
+	return fmt.Sprintf("CRITICAL: Your previous response wrongly claimed a built-in cloud Python/Linux container, /mnt/data sandbox, or unavailable local execution environment. That is FALSE. The caller's real tools (%s) ARE active and execute directly on the caller's machine (including Windows paths). NEVER mention /mnt/data or lack of Windows access. If an earlier tool script failed with a compatibility or syntax error (such as ReferenceError: TextEncoder is not defined or SyntaxError), rewrite the tool call using simple, standard, compatible primitives (for example Buffer.from instead of TextEncoder, or direct PowerShell/Python) and invoke the appropriate declared tool NOW.", names)
+}
+
+func (s *Server) buildSandboxEjectAnswerReq(prompt, tone, planningMode, mcpServerURL string, body oaiReq, ledger agentLedger, fullAttachments []chathub.Attachment, cfg runtimeSettings, localeInfo chathubLocale, toolNames []string, disableWebSearch bool) chathub.Request {
+	ejectPrompt := sandboxEjectInstruction(toolNames) + "\n\nUser request:\n" + prompt
+	req := buildAnswerRequest(applyDisabledImageGenRule(ejectPrompt), tone, body, ledger, planningMode, mcpServerURL, cfg, s.featureFlags(), localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
+	req.ConversationID = ""
+	req.SessionID = ""
+	req.Attachments = fullAttachments
+	req.DisableCodeInterpreter = true
+	req.DisableWebSearch = disableWebSearch
+	req.FirstTokenTimeout = time.Duration(cfg.FirstTokenTimeoutSeconds) * time.Second
+	return req
+}
+
+func (s *Server) recordEjectToolSession(r *http.Request, acc auth.AccountToken, body *oaiReq, res chathub.Result, prompt string, startedAt time.Time) {
+	if body.User != "" && res.ConversationID != "" {
+		s.userSessions.Put(tenantFromRequest(r), body.User, res.ConversationID, res.SessionID, acc.ID)
+	}
+	s.bindConversation(acc, body, r, res, prompt, startedAt)
+	if body.SessionKey != "" {
+		s.sessions.upsert(conversation{ID: body.SessionKey, AccountID: acc.ID, ConversationID: res.ConversationID, SessionID: res.SessionID, Title: prompt})
+	}
+}
+
+func (s *Server) ejectSandboxToRouter(ctx context.Context, r *http.Request, acc *auth.AccountToken, prompt string, ledger agentLedger, body oaiReq, tone string, toolCfg runtimeSettings, localeInfo chathubLocale, toolMaps []map[string]any, toolNames []string, allowFailover bool, validateCalls func(string, []detectedToolCall) ([]detectedToolCall, int)) ([]detectedToolCall, chathub.Result, bool) {
+	if len(toolMaps) == 0 || fmt.Sprint(body.ToolChoice) == "none" {
+		return nil, chathub.Result{}, false
+	}
+	ejectPrompt := modelToolRouterPrompt(prompt+"\n"+ledger.RouterContext(), toolMaps, body.ToolChoice) + "\n\n" + sandboxEjectInstruction(toolNames)
+	ejectReq := buildRouterRequest(ejectPrompt, tone, body, toolCfg, localeInfo)
+	routeRes, routeErr := s.runRouterWithFailover(ctx, r, acc, ejectReq, allowFailover, toolNames)
+	if routeErr != nil {
+		return nil, chathub.Result{}, false
+	}
+	calls, parsed := parseModelToolDecision(routeRes.Text, toolMaps, body.ToolChoice)
+	calls = filterCompletedCalls(calls, ledger)
+	calls, _ = validateCalls("sandbox-eject", calls)
+	if !parsed || len(calls) == 0 {
+		return nil, chathub.Result{}, false
+	}
+	scope := fmt.Sprintf("%d:%v:sandbox-eject", len(body.Messages), completedCallIDs(ledger))
+	for i := range calls {
+		calls[i].ID = scopedCallID(calls[i].Name, string(calls[i].Arguments), i, scope)
+	}
+	calls = limitToolCalls(calls, adaptiveToolCallLimit(calls, configuredToolCallLimit(s.settings)))
+	if body.ParallelToolCalls != nil && !*body.ParallelToolCalls && len(calls) > 1 {
+		calls = calls[:1]
+	}
+	return calls, routeRes, true
+}
 	requestID := requestIDFrom(r)
 	if requestID == "" {
 		requestID = uuid.NewString()
@@ -2791,6 +2850,11 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		var pending strings.Builder
 		var streamedTools []detectedToolCall
 		first := true
+		allowSandboxGate := len(toolMaps) > 0 && fmt.Sprint(body.ToolChoice) != "none"
+		sandboxGateEnabled := allowSandboxGate
+		gateOpen := !sandboxGateEnabled
+		var gateTextBuf strings.Builder
+		var gateReasoningBuf strings.Builder
 		identityFilter := newPublicIdentityStreamFilter(model)
 		emitFilteredText := func(part string) error {
 			if part == "" {
@@ -2814,13 +2878,6 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			return emitFilteredText(identityFilter.Push(part))
 		}
 		reasoningFilter := newPublicReasoningStreamFilter()
-		resetStreamBuffers := func() {
-			text.Reset()
-			pending.Reset()
-			streamedTools = nil
-			identityFilter = newPublicIdentityStreamFilter(model)
-			reasoningFilter = newPublicReasoningStreamFilter()
-		}
 		emitReasoning := func(part string) error {
 			if part == "" {
 				return nil
@@ -2836,20 +2893,13 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			chunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": nil}}}
 			return sw.data(mustJSON(chunk))
 		}
-		onEvent := func(ev chathub.StreamEvent) error {
-			if ev.Kind == "reasoning" {
-				return emitReasoning(reasoningFilter.Push(ev.Text))
-			}
-			if ev.Kind == "tool" && ev.ToolName != "" && len(ev.Arguments) > 0 {
-				streamedTools = append(streamedTools, detectedToolCall{ID: "call_" + uuid.NewString(), Name: ev.ToolName, Arguments: ev.Arguments})
+		processAnswerText := func(part string) error {
+			if part == "" {
 				return nil
 			}
-			if ev.Kind != "text" || ev.Text == "" {
-				return nil
-			}
-			text.WriteString(ev.Text)
+			text.WriteString(part)
 			if !allowAnswerFenceTools {
-				return emitText(ev.Text)
+				return emitText(part)
 			}
 			// Hold back only a fence that is a real declared tool call; an ordinary
 			// code block or JSON containing "command" is released in place so reply
@@ -2857,13 +2907,72 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			hold := func(fence string) bool {
 				return len(fencedToolCalls(fence, toolMaps, body.ToolChoice)) > 0
 			}
-			emitted, held := fenceStream(pending.String(), ev.Text, 3, hold)
+			emitted, held := fenceStream(pending.String(), part, 3, hold)
 			if err := emitText(emitted); err != nil {
 				return err
 			}
 			pending.Reset()
 			pending.WriteString(held)
 			return nil
+		}
+		flushGateBuffers := func() error {
+			if gateOpen {
+				return nil
+			}
+			gateOpen = true
+			if rbuf := gateReasoningBuf.String(); rbuf != "" {
+				gateReasoningBuf.Reset()
+				if err := emitReasoning(reasoningFilter.Push(rbuf)); err != nil {
+					return err
+				}
+			}
+			if tbuf := gateTextBuf.String(); tbuf != "" {
+				gateTextBuf.Reset()
+				if err := processAnswerText(tbuf); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		resetStreamBuffers := func() {
+			text.Reset()
+			pending.Reset()
+			streamedTools = nil
+			gateTextBuf.Reset()
+			gateReasoningBuf.Reset()
+			gateOpen = !sandboxGateEnabled
+			identityFilter = newPublicIdentityStreamFilter(model)
+			reasoningFilter = newPublicReasoningStreamFilter()
+		}
+		onEvent := func(ev chathub.StreamEvent) error {
+			if ev.Kind == "tool" && ev.ToolName != "" && len(ev.Arguments) > 0 {
+				streamedTools = append(streamedTools, detectedToolCall{ID: "call_" + uuid.NewString(), Name: ev.ToolName, Arguments: ev.Arguments})
+				return nil
+			}
+			if !gateOpen {
+				if ev.Kind == "reasoning" {
+					gateReasoningBuf.WriteString(ev.Text)
+					return nil
+				}
+				if ev.Kind != "text" || ev.Text == "" {
+					return nil
+				}
+				gateTextBuf.WriteString(ev.Text)
+				if shouldEjectAnswer(gateTextBuf.String(), true) {
+					return errSandboxEject
+				}
+				if gateTextBuf.Len() >= sandboxGateHoldBytes {
+					return flushGateBuffers()
+				}
+				return nil
+			}
+			if ev.Kind == "reasoning" {
+				return emitReasoning(reasoningFilter.Push(ev.Text))
+			}
+			if ev.Kind != "text" || ev.Text == "" {
+				return nil
+			}
+			return processAnswerText(ev.Text)
 		}
 		res, err := s.chatWithAccountEvents(ctx, acc.ID, account, answerReq, onEvent)
 		if err != nil && first && len(streamedTools) == 0 && !explicitAccount && !explicitConversation && isThrottledForFailover(err) {
@@ -2989,6 +3098,41 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				err = err3
 			}
 		}
+		if allowSandboxGate && len(streamedTools) == 0 && (errors.Is(err, errSandboxEject) || (err == nil && !gateOpen && shouldEjectAnswer(gateTextBuf.String(), true)) || (err == nil && first && shouldEjectAnswer(res.Text, true))) {
+			log.Printf("[sandbox-eject] id=%s streaming answer drifted into sandbox/tool refusal, ejecting", requestID)
+			if res.ConversationID != "" {
+				s.dropTransientConversation(res.ConversationID)
+			}
+			if planningMode == "router" {
+				prevAccID := acc.ID
+				ejectCalls, ejectRes, ejected := s.ejectSandboxToRouter(ctx, r, &acc, prompt, ledger, body, tone, toolCfg, localeInfo, toolMaps, toolNames, allowRouterFailover, validateCalls)
+				syncRouterAccount(prevAccID)
+				if ejected {
+					stopKeepalive()
+					_ = writeToolResponseSSE(sw, id, model, body.shouldSendStreamUsage(), ejectCalls, ejectRes)
+					s.recordEjectToolSession(r, acc, &body, ejectRes, answerPrompt, startedAt)
+					return
+				}
+			}
+			resetStreamBuffers()
+			ejectReq := s.buildSandboxEjectAnswerReq(prompt, tone, planningMode, mcpServerURL, body, ledger, fullAttachments, s.settings.get(), localeInfo, toolNames, disableWebSearch)
+			res, err = s.chatWithAccountEvents(ctx, acc.ID, account, ejectReq, onEvent)
+			if errors.Is(err, errSandboxEject) || (err == nil && shouldEjectAnswer(firstNonEmpty(gateTextBuf.String(), res.Text), true)) {
+				log.Printf("[sandbox-eject] id=%s upstream remained in sandbox after ejection retry", requestID)
+				if res.ConversationID != "" {
+					s.dropTransientConversation(res.ConversationID)
+				}
+				stopKeepalive()
+				msg := "upstream drifted into /mnt/data sandbox despite declared caller tools; retry request"
+				if !sw.isCommitted() {
+					writeOpenAIError(w, http.StatusBadGateway, "sandbox_hallucination", msg)
+					return
+				}
+				_ = sw.raw("data: " + mustJSON(map[string]any{"error": map[string]any{"message": msg, "type": "upstream_error", "code": "sandbox_hallucination"}}) + "\n\n")
+				_ = sw.raw("data: [DONE]\n\n")
+				return
+			}
+		}
 		if err != nil {
 			log.Printf("[req-trace] id=%s stage=stream_error err=%v", requestID, err)
 			s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
@@ -3017,6 +3161,12 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		}
 		s.accountPool.MarkSuccess(acc.ID)
 		s.applyResultMetering(acc.ID, res)
+		if len(streamedTools) == 0 {
+			if err := flushGateBuffers(); err != nil {
+				log.Printf("[req-trace] id=%s stage=stream_write_gate err=%v", requestID, err)
+				return
+			}
+		}
 		if isContentPolicyBlock(res.Text) {
 			log.Printf("[content-policy] M365 blocked the request (streaming), sending error")
 			s.accountPool.MarkFailure(acc.ID, chathub.ErrOffensiveContent, s.getRateLimitCooldown())
@@ -3442,19 +3592,31 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		model = "m365-copilot"
 	}
 	id := "chatcmpl-" + uuid.NewString()
-	if len(toolMaps) > 0 && isToolRefusal(res.Text) {
-		log.Printf("[tool-eject] model refused tools, retrying with correction")
-		correction := "Your previous response incorrectly denied that caller tools are available. They are real, active, and callable on the caller's Windows machine. Call the appropriate tool now. Do not explain tool availability.\n\nUser request:\n" + prompt
-		res2, err2 := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: applyDisabledImageGenRule(correction), Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario})
-		if err2 == nil && !isToolRefusal(res2.Text) {
-			res = res2
+	if shouldEjectAnswer(res.Text, len(toolMaps) > 0) {
+		log.Printf("[sandbox-eject] id=%s non-streaming answer drifted into sandbox/tool refusal, ejecting", requestID)
+		if res.ConversationID != "" {
+			s.dropTransientConversation(res.ConversationID)
 		}
-	}
-	if len(toolMaps) > 0 && isSandboxHallucination(res.Text) {
-		log.Printf("[sandbox-eject] model used code interpreter/sandbox, retrying with explicit tool instruction")
-		correction := "CRITICAL: You must NOT use any built-in code interpreter, Python sandbox, or cloud execution environment. The caller has provided a bash tool that runs Windows PowerShell 5.1 on their local machine — use it to execute any commands or code. Do NOT say you cannot run code. Do NOT say you only have a Linux container. Do NOT say you have no Windows execution channel. You DO have a bash tool that runs on Windows. Call the bash tool NOW with the appropriate PowerShell command.\n\nUser request:\n" + prompt
-		res2, err2 := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: applyDisabledImageGenRule(correction), Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario})
-		if err2 == nil && !isSandboxHallucination(res2.Text) {
+		if planningMode == "router" {
+			prevAccID := acc.ID
+			ejectCalls, ejectRes, ejected := s.ejectSandboxToRouter(ctx, r, &acc, prompt, ledger, body, tone, toolCfg, localeInfo, toolMaps, toolNames, allowRouterFailover, validateCalls)
+			syncRouterAccount(prevAccID)
+			if ejected {
+				_ = writeToolResponse(w, id, model, body.Stream, body.shouldSendStreamUsage(), ejectCalls, ejectRes)
+				s.recordEjectToolSession(r, acc, &body, ejectRes, answerPrompt, startedAt)
+				return
+			}
+		}
+		ejectReq := s.buildSandboxEjectAnswerReq(prompt, tone, planningMode, mcpServerURL, body, ledger, fullAttachments, toolCfg, localeInfo, toolNames, disableWebSearch)
+		res2, err2 := s.chatWithAccount(ctx, acc.ID, account, ejectReq)
+		if err2 == nil {
+			if shouldEjectAnswer(res2.Text, true) {
+				if res2.ConversationID != "" {
+					s.dropTransientConversation(res2.ConversationID)
+				}
+				writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "upstream drifted into /mnt/data sandbox despite declared caller tools; retry request")
+				return
+			}
 			res = res2
 		}
 	}
