@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -283,36 +284,89 @@ func utf8SafeCut(s string) int {
 	return n
 }
 
-// safeTagBoundary trims end back to the start of a markup tag that the cut
-// would otherwise split, so "<影剧" and "剧>" reach the cleaner as one tag
-// instead of leaking as literal text. Returns end unchanged when the cut is
-// not inside a tag.
+const (
+	maxPartialTagBytes  = 96
+	maxPendingSpanBytes = 160
+)
+
+var pendingOpenTagPattern = regexp.MustCompile(`<([\p{L}\p{N}](?:[\p{L}\p{N}_.+\-#& ]{0,46}[\p{L}\p{N}+#])?)(\s+[^<>]*)?>`)
+
+var htmlVoidTags = map[string]bool{
+	"area": true, "base": true, "br": true, "col": true, "embed": true,
+	"hr": true, "img": true, "input": true, "link": true, "meta": true,
+	"param": true, "source": true, "track": true, "wbr": true,
+}
+
+// pendingTagStart returns the byte index in s where an incomplete or unclosed
+// inline markup tag begins (within the trailing line / window), or -1 if s is
+// safe to emit completely.
+func pendingTagStart(s string) int {
+	if s == "" || strings.IndexByte(s, '<') < 0 {
+		return -1
+	}
+	winStart := 0
+	if nl := strings.LastIndexByte(s, '\n'); nl >= 0 {
+		winStart = nl + 1
+	}
+	if len(s)-winStart > maxPendingSpanBytes {
+		winStart = len(s) - maxPendingSpanBytes
+		for winStart < len(s) && !utf8.RuneStart(s[winStart]) {
+			winStart++
+		}
+	}
+	window := s[winStart:]
+	if strings.IndexByte(window, '<') < 0 {
+		return -1
+	}
+	holdIdx := -1
+	for _, loc := range pendingOpenTagPattern.FindAllStringSubmatchIndex(window, -1) {
+		fullStart, fullEnd := loc[0], loc[1]
+		full := window[fullStart:fullEnd]
+		if strings.HasSuffix(full, "/>") {
+			continue
+		}
+		name := strings.TrimSpace(window[loc[2]:loc[3]])
+		if name == "" || htmlVoidTags[strings.ToLower(name)] {
+			continue
+		}
+		closeRe := regexp.MustCompile(`</` + regexp.QuoteMeta(name) + `\s*>`)
+		if !closeRe.MatchString(window[fullEnd:]) {
+			holdIdx = winStart + fullStart
+			break
+		}
+	}
+	if open := strings.LastIndexByte(window, '<'); open >= 0 && open > strings.LastIndexByte(window, '>') {
+		if len(window[open:]) <= maxPartialTagBytes {
+			unterminated := winStart + open
+			if holdIdx < 0 || unterminated < holdIdx {
+				holdIdx = unterminated
+			}
+		}
+	}
+	return holdIdx
+}
+
+// safeTagBoundary trims end back to the start of an incomplete or unclosed
+// markup tag that the cut would otherwise split, so tags split across deltas
+// or containing periods (e.g. "<GPT-6.3 Astra>") reach the cleaner intact.
 func safeTagBoundary(value string, end int) int {
 	if end <= 0 || end > len(value) {
 		return end
 	}
-	head := value[:end]
-	open := strings.LastIndexByte(head, '<')
-	if open < 0 || open < strings.LastIndexByte(head, '>') {
-		return end
+	if idx := pendingTagStart(value[:end]); idx >= 0 {
+		return idx
 	}
-	return open
+	return end
 }
 
 // holdPartialTag splits an already-cleaned stream chunk at a trailing
-// unterminated tag and returns the part safe to emit plus the fragment to carry
-// into the next chunk. A '<' with no '>' is never emitted on its own, because
-// the tag name that follows it is what decides whether the pair must go.
+// unterminated or unclosed inline tag and returns the part safe to emit plus
+// the fragment to carry into the next chunk.
 func holdPartialTag(cleaned string) (string, string) {
-	open := strings.LastIndexByte(cleaned, '<')
-	if open < 0 || open < strings.LastIndexByte(cleaned, '>') {
-		return cleaned, ""
+	if idx := pendingTagStart(cleaned); idx >= 0 {
+		return cleaned[:idx], cleaned[idx:]
 	}
-	tail := cleaned[open:]
-	if len(tail) > 96 || strings.ContainsRune(tail, '\n') {
-		return cleaned, ""
-	}
-	return cleaned[:open], tail
+	return cleaned, ""
 }
 
 var (
@@ -412,6 +466,11 @@ func stripPairedEntityTags(text string) string {
 // whitelist always trails the model by one release.
 var anyMarkupTagPattern = regexp.MustCompile(`</?([\p{L}\p{N}][\p{L}\p{N}_.\-]{0,23})[^<>]*>`)
 
+// closingMarkupTagPattern matches closing markup tags, including multi-word
+// entity labels emitted by M365 Copilot such as </Vals AI>, </Responses API>,
+// </Agents API>, </GPT-6.3 Astra>, </影剧>, </Organization>.
+var closingMarkupTagPattern = regexp.MustCompile(`</([\p{L}\p{N}](?:[\p{L}\p{N}_.+\-#& ]{0,46}[\p{L}\p{N}+#])?)\s*>`)
+
 // isASCIIMarkupName reports whether a tag name is pure ASCII. ASCII names are
 // only stripped when a matching closing tag (or a self-closing form) exists,
 // because "List<String>", "<https://example.com>" and C++ "vector<int>" are
@@ -427,15 +486,46 @@ func isASCIIMarkupName(name string) bool {
 }
 
 // stripAnyMarkupTags removes entity markup in any language while keeping the
-// text it wraps: "<影剧>《夺金战》</影剧>" becomes "《夺金战》". Paired tags are
-// stripped for every name; unpaired tags only when the name is non-ASCII. The
-// pass loop handles nesting such as "<机构><影剧>x</影剧></机构>".
+// text it wraps: "<影剧>《夺金战》</影剧>" becomes "《夺金战》", and
+// "<Vals AI>Vals AI</Vals AI>" becomes "Vals AI". Paired tags are stripped for
+// every name (including multi-word labels with spaces or punctuation); unpaired
+// tags are only stripped when self-closing or when the name is non-ASCII.
 func stripAnyMarkupTags(text string) string {
 	if text == "" || strings.IndexByte(text, '<') < 0 {
 		return text
 	}
 	for pass := 0; pass < 6; pass++ {
 		changed := false
+		// 1. Strip paired tags driven by explicit closing tags (longest name first
+		// so "<AI Studio>" is stripped before "<AI>").
+		pairedSeen := make(map[string]bool, 8)
+		pairedNames := make([]string, 0, 8)
+		for _, m := range closingMarkupTagPattern.FindAllStringSubmatch(text, -1) {
+			name := strings.TrimSpace(m[1])
+			if name == "" || pairedSeen[name] {
+				continue
+			}
+			pairedSeen[name] = true
+			pairedNames = append(pairedNames, name)
+		}
+		sort.Slice(pairedNames, func(i, j int) bool {
+			return len(pairedNames[i]) > len(pairedNames[j])
+		})
+		for _, name := range pairedNames {
+			quoted := regexp.QuoteMeta(name)
+			openRe := regexp.MustCompile("<" + quoted + `(?:>|[\s/][^<>]*>)`)
+			closeRe := regexp.MustCompile("</" + quoted + `\s*>`)
+			if !openRe.MatchString(text) && !strings.ContainsRune(name, ' ') && isASCIIMarkupName(name) {
+				continue
+			}
+			next := closeRe.ReplaceAllString(openRe.ReplaceAllString(text, ""), "")
+			if next != text {
+				text = next
+				changed = true
+			}
+		}
+
+		// 2. Fallback for self-closing tags and unpaired non-ASCII entity labels.
 		seen := make(map[string]bool, 8)
 		names := make([]string, 0, 8)
 		for _, m := range anyMarkupTagPattern.FindAllStringSubmatch(text, -1) {
@@ -453,7 +543,7 @@ func stripAnyMarkupTags(text string) string {
 			if !paired && !selfClosing && isASCIIMarkupName(name) {
 				continue
 			}
-			pattern := regexp.MustCompile(`</?` + quoted + `[^<>]*>`)
+			pattern := regexp.MustCompile("</?" + quoted + `(?:>|[\s/][^<>]*>)`)
 			if next := pattern.ReplaceAllString(text, ""); next != text {
 				text = next
 				changed = true
@@ -786,11 +876,8 @@ func (f *publicIdentityStreamFilter) Push(fragment string) string {
 		f.pending = f.pending[cut:]
 		f.citePending += stripReplacementChars(out)
 		cleaned, rest := stripCitationMarkersStream(f.citePending)
-		f.citePending = rest
 		clean, carry := holdPartialTag(cleaned)
-		if carry != "" {
-			f.pending = carry + f.pending
-		}
+		f.citePending = carry + rest
 		return clean
 	}
 	f.pending += fragment
@@ -843,7 +930,7 @@ func (f *publicIdentityStreamFilter) consume(final bool) string {
 	}
 	out := f.pending[:cut]
 	f.pending = f.pending[cut:]
-	return stripReplacementChars(out)
+	return stripGatewayPromptLeaks(stripUpstreamMarkup(stripEntityTags(stripReplacementChars(out))))
 }
 
 type publicReasoningStreamFilter struct {
@@ -866,11 +953,8 @@ func (f *publicReasoningStreamFilter) Push(fragment string) string {
 		f.pending = f.pending[cut:]
 		f.citePending += stripReplacementChars(out)
 		cleaned, rest := stripCitationMarkersStream(f.citePending)
-		f.citePending = rest
 		clean, carry := holdPartialTag(cleaned)
-		if carry != "" {
-			f.pending = carry + f.pending
-		}
+		f.citePending = carry + rest
 		return clean
 	}
 	f.pending += fragment

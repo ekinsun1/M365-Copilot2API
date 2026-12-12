@@ -581,3 +581,79 @@ func TestPublicIdentityStreamFilterStripsSplitLocalisedTag(t *testing.T) {
 		t.Fatalf("split localised tag leaked:\nwant: %q\n got: %q", want, got.String())
 	}
 }
+
+func TestStripEntityTagsRemovesMultiWordLabels(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{
+			name: "vals_ai",
+			in:   "它在 <Vals AI>Vals AI</Vals AI> Code Migration v1.1 基准测试中取得 89.6%。",
+			want: "它在 Vals AI Code Migration v1.1 基准测试中取得 89.6%。",
+		},
+		{
+			name: "responses_api",
+			in:   "Codex 和 <Responses API>Responses API</Responses API> 新增“持续模式”",
+			want: "Codex 和 Responses API 新增“持续模式”",
+		},
+		{
+			name: "responses_and_agents_api",
+			in:   "开发者可通过 <Responses API>Responses API</Responses API> 和 <Agents API>Agents API</Agents API> 使用音频与视频理解能力。",
+			want: "开发者可通过 Responses API 和 Agents API 使用音频与视频理解能力。",
+		},
+		{
+			name: "dots_and_languages",
+			in:   "<GPT-6.3 Astra>GPT-6.3 Astra</GPT-6.3 Astra> 与 <C++>C++</C++> 和 <C#>C#</C#>",
+			want: "GPT-6.3 Astra 与 C++ 和 C#",
+		},
+		{
+			name: "longer_name_before_shorter_prefix",
+			in:   "<AI>a</AI> and <AI Studio>b</AI Studio>",
+			want: "a and b",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := stripEntityTags(tc.in); got != tc.want {
+				t.Fatalf("stripEntityTags(%q)=%q want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPublicIdentityStreamFilterStripsSplitMultiWordEntityTags(t *testing.T) {
+	chunks := []string{
+		"它在 <Vals", " AI>Vals", " AI</Vals", " AI> 和 <GPT-6.3",
+		" Astra>GPT-6.", "3 Astra</GPT-6.3", " Astra> 以及 <Responses API>",
+		"Responses API", "</Responses API> 和 <Agents", " API>Agents API</Agents API>。",
+	}
+	want := "它在 Vals AI 和 GPT-6.3 Astra 以及 Responses API 和 Agents API。"
+	proseChunks := []string{
+		"List<String", "> 是泛型", "写法\n参考 ", "<https://example", ".com/a> 与 ", "a < b 且 c > d。",
+	}
+	wantProse := "List<String> 是泛型写法\n参考 <https://example.com/a> 与 a < b 且 c > d。"
+
+	for _, policy := range []string{"true", "false"} {
+		t.Run("policy_"+policy, func(t *testing.T) {
+			t.Setenv("M365_PUBLIC_IDENTITY_POLICY", policy)
+
+			filter := newPublicIdentityStreamFilter("gpt-5.6-reasoning")
+			var got strings.Builder
+			for _, c := range chunks {
+				got.WriteString(filter.Push(c))
+			}
+			got.WriteString(filter.Flush())
+			if got.String() != want {
+				t.Fatalf("multi-word entity tag leaked (policy=%s):\nwant: %q\n got: %q", policy, want, got.String())
+			}
+
+			proseFilter := newPublicIdentityStreamFilter("gpt-5.6-reasoning")
+			var gotProse strings.Builder
+			for _, c := range proseChunks {
+				gotProse.WriteString(proseFilter.Push(c))
+			}
+			gotProse.WriteString(proseFilter.Flush())
+			if gotProse.String() != wantProse {
+				t.Fatalf("legit prose/code was altered (policy=%s):\nwant: %q\n got: %q", policy, wantProse, gotProse.String())
+			}
+		})
+	}
+}
