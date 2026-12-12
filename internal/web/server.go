@@ -2447,6 +2447,11 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		s.writePublicIdentityChatResponse(w, r, &body, prompt, answer, startedAt)
 		return
 	}
+	if answer, ok := disabledImageGenerationAnswer(body.Messages); ok && responseFormat == nil {
+		log.Printf("[req-trace] id=%s stage=local_image_unsupported elapsed_ms=%d", requestID, time.Since(startedAt).Milliseconds())
+		s.writePublicIdentityChatResponse(w, r, &body, prompt, answer, startedAt)
+		return
+	}
 
 	if body.SessionKey != "" {
 		if v, ok := s.sessions.get(body.SessionKey); ok {
