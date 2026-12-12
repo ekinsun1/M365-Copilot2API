@@ -95,17 +95,24 @@ func flattenPromptMessages(messages []oaiMsg, attachments []chathub.Attachment) 
 			role = "user"
 		}
 		lastRole = role
-		content := m.Content
+		var txt string
+		var files []chathub.Attachment
 		if role == "tool" {
-			switch v := content.(type) {
+			switch v := m.Content.(type) {
 			case nil:
-				content = ""
 			case string:
+				txt = v
+			case []any:
+				txt, files = parseContent(v)
+				if strings.TrimSpace(txt) == "" && len(files) == 0 {
+					txt = mustJSON(v)
+				}
 			default:
-				content = mustJSON(v)
+				txt = mustJSON(v)
 			}
+		} else {
+			txt, files = parseContent(m.Content)
 		}
-		txt, files := parseContent(content)
 		attachments = append(attachments, files...)
 		txt = strings.TrimSpace(txt)
 		if role == "user" && len(m.ToolCalls) == 0 && txt != "" {

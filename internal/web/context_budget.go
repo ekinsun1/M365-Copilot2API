@@ -42,7 +42,7 @@ func estimateMessageTokens(m oaiMsg, counter func(string) int) int {
 	tokens += counter(m.Role)
 	tokens += counter(m.Name)
 	tokens += counter(m.ToolCallID)
-	tokens += serializedTokenCount(m.Content, counter)
+	tokens += estimateContentTokens(m.Content, counter)
 	for _, call := range m.ToolCalls {
 		tokens += serializedTokenCount(call, counter)
 	}

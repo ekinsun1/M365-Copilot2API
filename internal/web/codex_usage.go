@@ -24,6 +24,7 @@ const (
 	toolChoiceProtocolTokens = 2
 	replyPrimingTokens       = 3
 	outputProtocolTokens     = 3
+	attachmentProtocolTokens = 1024
 )
 
 var (
@@ -89,6 +90,26 @@ func serializedTokenCount(v any, count func(string) int) int {
 	return count(string(b))
 }
 
+func estimateContentTokens(v any, count func(string) int) int {
+	if count == nil {
+		count = estimateBudgetTokens
+	}
+	switch c := v.(type) {
+	case nil:
+		return 0
+	case string:
+		return count(c)
+	case []any:
+		txt, files := parseContent(c)
+		if len(files) > 0 || strings.TrimSpace(txt) != "" {
+			return count(txt) + len(files)*attachmentProtocolTokens
+		}
+		return serializedTokenCount(c, count)
+	default:
+		return serializedTokenCount(v, count)
+	}
+}
+
 // estimateResponsesUsage is a local Codex context estimate, never billing data.
 func estimateResponsesUsage(model string, input []oaiMsg, tools []chathub.Tool, toolChoice any, output string) responsesUsageEstimate {
 	count, source := tokenEstimator(model)
@@ -96,7 +117,7 @@ func estimateResponsesUsage(model string, input []oaiMsg, tools []chathub.Tool, 
 	for _, message := range input {
 		in += messageProtocolTokens
 		in += count(message.Role)
-		in += serializedTokenCount(message.Content, count)
+		in += estimateContentTokens(message.Content, count)
 		in += count(message.Name)
 		in += count(message.ToolCallID)
 		for _, call := range message.ToolCalls {
