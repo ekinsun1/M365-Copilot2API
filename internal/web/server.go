@@ -2323,7 +2323,7 @@ func (s *Server) recordEjectToolSession(r *http.Request, acc auth.AccountToken, 
 	}
 }
 
-func (s *Server) ejectSandboxToRouter(ctx context.Context, r *http.Request, acc *auth.AccountToken, prompt string, ledger agentLedger, body oaiReq, tone string, toolCfg runtimeSettings, localeInfo chathubLocale, toolMaps []map[string]any, toolNames []string, allowFailover bool, validateCalls func(string, []detectedToolCall) ([]detectedToolCall, int)) ([]detectedToolCall, chathub.Result, bool) {
+func (s *Server) ejectSandboxToRouter(ctx context.Context, r *http.Request, acc *auth.AccountToken, prompt string, ledger agentLedger, activeLedger agentLedger, body oaiReq, tone string, toolCfg runtimeSettings, localeInfo chathubLocale, toolMaps []map[string]any, toolNames []string, allowFailover bool, validateCalls func(string, []detectedToolCall) ([]detectedToolCall, int)) ([]detectedToolCall, chathub.Result, bool) {
 	if len(toolMaps) == 0 || fmt.Sprint(body.ToolChoice) == "none" {
 		return nil, chathub.Result{}, false
 	}
@@ -2334,7 +2334,7 @@ func (s *Server) ejectSandboxToRouter(ctx context.Context, r *http.Request, acc 
 		return nil, chathub.Result{}, false
 	}
 	calls, parsed := parseModelToolDecision(routeRes.Text, toolMaps, body.ToolChoice)
-	calls = filterCompletedCalls(calls, ledger)
+	calls = filterCompletedCalls(calls, activeLedger)
 	calls, _ = validateCalls("sandbox-eject", calls)
 	if !parsed || len(calls) == 0 {
 		return nil, chathub.Result{}, false
@@ -2349,6 +2349,8 @@ func (s *Server) ejectSandboxToRouter(ctx context.Context, r *http.Request, acc 
 	}
 	return calls, routeRes, true
 }
+
+func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	requestID := requestIDFrom(r)
 	if requestID == "" {
 		requestID = uuid.NewString()
@@ -3105,7 +3107,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			}
 			if planningMode == "router" {
 				prevAccID := acc.ID
-				ejectCalls, ejectRes, ejected := s.ejectSandboxToRouter(ctx, r, &acc, prompt, ledger, body, tone, toolCfg, localeInfo, toolMaps, toolNames, allowRouterFailover, validateCalls)
+				ejectCalls, ejectRes, ejected := s.ejectSandboxToRouter(ctx, r, &acc, prompt, ledger, activeLedger, body, tone, toolCfg, localeInfo, toolMaps, toolNames, allowRouterFailover, validateCalls)
 				syncRouterAccount(prevAccID)
 				if ejected {
 					stopKeepalive()
@@ -3599,7 +3601,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		}
 		if planningMode == "router" {
 			prevAccID := acc.ID
-			ejectCalls, ejectRes, ejected := s.ejectSandboxToRouter(ctx, r, &acc, prompt, ledger, body, tone, toolCfg, localeInfo, toolMaps, toolNames, allowRouterFailover, validateCalls)
+			ejectCalls, ejectRes, ejected := s.ejectSandboxToRouter(ctx, r, &acc, prompt, ledger, activeLedger, body, tone, toolCfg, localeInfo, toolMaps, toolNames, allowRouterFailover, validateCalls)
 			syncRouterAccount(prevAccID)
 			if ejected {
 				_ = writeToolResponse(w, id, model, body.Stream, body.shouldSendStreamUsage(), ejectCalls, ejectRes)
