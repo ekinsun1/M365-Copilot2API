@@ -67,14 +67,24 @@ func TestAdminSettingsHTTP(t *testing.T) {
 	}
 	// Default model mappings are intentionally empty: no fake model names are
 	// shipped. Custom mappings can be added through the console.
-	if len(getBody.CodexModels) == 0 || len(getBody.UpstreamTones) == 0 {
-		t.Fatalf("missing model mapping settings: %#v", getBody)
+	if len(getBody.CodexModels) == 0 || len(getBody.UpstreamTones) != 1 || getBody.UpstreamTones[0] != "Gpt_5_6_Reasoning" {
+		t.Fatalf("unexpected model mapping settings: %#v", getBody)
+	}
+	var rawGet struct {
+		Settings map[string]any `json:"settings"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &rawGet); err != nil {
+		t.Fatal(err)
+	}
+	for _, removed := range []string{"imageTimeoutSeconds", "enableMemoryV2", "enableDeepWork", "enableComputerUse", "enableRealtimeVoice", "enableDesignerImageGen4o", "enableCodeCanvas"} {
+		if _, exists := rawGet.Settings[removed]; exists {
+			t.Fatalf("removed setting %q still present in JSON: %#v", removed, rawGet.Settings)
+		}
 	}
 	v := st.get()
 	v.MaxToolCallsPerTurn = 1
 	v.MaxToolRounds = 24
 	v.ChatTimeoutSeconds = 75
-	v.ImageTimeoutSeconds = 180
 	b, _ := json.Marshal(v)
 	r = httptest.NewRequest(http.MethodPut, "/api/admin/settings", bytes.NewReader(b))
 	w = httptest.NewRecorder()

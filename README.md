@@ -74,7 +74,7 @@ M365 Copilot2API 是一个用 Go 编写的自托管网关，把微软 365 Copilo
 | 用量与 SLA 统计 | 按 key / 账号 / 模型 / 端点聚合（`usage.jsonl`），并提供 `/api/metrics` SLA 指标 |
 | 缓存命中统计 | 命中率、节省 token 仪表盘 |
 | 多模态输入 | 支持图片等附件（base64 data URL / https URL），自动完成 M365 上传与消息注解注入 |
-| 图像生成 | `/v1/images/generations`、`/v1/images/edits` 与异步任务 `/v1/images/tasks`（默认关闭直接提示不支持生图，避免空耗上游；可通过 `M365_ENABLE_IMAGE_GENERATION=true` 按需开启） |
+| 图像生成（已停用） | 已彻底移除上游生图能力、生图模型与相关特性开关；调用 `/v1/images/*`、生图模型 ID 或直接发送生图指令时，网关会在本地零等待直接返回「不支持生图功能」（图片上传识图继续保留） |
 | Web 控制台 | 现代化 React 控制台（亮/暗主题切换、实时版本/Commit 显示），一屏管理账号冷却、密钥、代理池、模型、对话与日志 |
 
 ## 近期核心修复与加固（Fork 增强）
@@ -97,10 +97,10 @@ M365 Copilot2API 是一个用 Go 编写的自托管网关，把微软 365 Copilo
    - 经 `gpt-5.6-reasoning` 头/中/尾埋针实测，`128K`–`512K` 上下文可稳定无损通过，而 `1M`（单帧约 `4.9 MB`）会触发微软 WebSocket 入口拒收秒断，推荐将 `M365_CONTEXT_WINDOW` 设在 `128000`–`512000` 之间。
 5. **私有标签与引用控制符全链路清洗**：
    - 修复多词带空格/符号标签（如 `<Vals AI>...</Vals AI>`、`<Responses API>...</Responses API>`、`<Agents API>...</Agents API>`）、非 ASCII 标签（如 `<影剧>`、`<人物>`）以及流式跨分片拆解和长段落冲洗时的漏剥问题，同时保留代码泛型（`List<String>`）、URL（`<https://...>`）与比较运算符不被误伤。
-6. **模型目录精简、异步生图与 CI/CD 容器化**：
-   - 内置模型目录聚焦为 `gpt-5.6-reasoning`（仍支持控制台自定义 `modelMappings`）；
-   - 新增 `/v1/images/tasks` 异步图像任务接口与 `/api/metrics` 指标端点；
-   - 补齐 `Dockerfile`、`docker-compose.yml` 与 GitHub Actions 自动测试及 GHCR 多架构镜像构建（`linux/amd64`、`linux/arm64`）。
+6. **模型/特性精简、禁生图秒拒与 CI/CD 容器化**：
+   - 内置模型目录与上游 tone 均精简聚焦为 `gpt-5.6-reasoning` / `Gpt_5_6_Reasoning`，移除已退役模型，避免下拉和同步混入失效项（仍支持控制台自定义 `modelMappings`）；
+   - 彻底移除上游生图能力（含 `Designer 图像 4o`、`生图超时`）及未使用的实验性开关（`记忆 V2`、`深度工作`、`计算机操作`、`实时语音`、`代码画布`）；`/v1/images/*`、生图模型及明显生图请求会在网关本地立即拒答「当前不支持生图功能」，避免无谓消耗上游并耗时超时，同时继续完整保留多模态图片上传识图；
+   - 补齐 `Dockerfile`、`docker-compose.yml` 与 GitHub Actions 自动测试及 GHCR 多架构镜像构建（`linux/amd64`、`linux/arm64`）与 `/api/metrics` SLA 指标。
 
 ## 架构
 
@@ -202,7 +202,6 @@ services:
       M365_ADMIN_PASSWORD_BOOTSTRAP_FILE: /run/secrets/m365_admin_password
       M365_CHAT_TIMEOUT_SECONDS: "300"
       M365_FIRST_TOKEN_TIMEOUT_SECONDS: "40"
-      M365_IMAGE_TIMEOUT_SECONDS: "150"
       # 推荐生产配置：开启身份与输出清洗、固定 router 模式并禁用内置沙盒劫持
       M365_PUBLIC_IDENTITY_POLICY: "${M365_PUBLIC_IDENTITY_POLICY:-true}"
       M365_TOOL_PLANNING_MODE: "router"
@@ -294,8 +293,6 @@ services:
 | `M365_MAX_OUTPUT_TOKENS` | `16384` | 最大输出 Token |
 | `M365_CHAT_TIMEOUT_SECONDS` | `120` | 聊天超时（秒；深度推理或长链路 Agent 建议 `300`） |
 | `M365_FIRST_TOKEN_TIMEOUT_SECONDS` | `40` | 首字超时（秒，15–600；超时自动触发单次容灾切号重试） |
-| `M365_IMAGE_TIMEOUT_SECONDS` | `150` | 图片处理超时（秒） |
-| `M365_ENABLE_IMAGE_GENERATION` | `false` | 生图开关；默认关闭（`/v1/images/*` 与生图模型直接返回 400 不支持生图），若账号具备上游生图权限可设为 `true` |
 | `M365_RATE_LIMIT_COOLDOWN_SECONDS` | `30` | 通用 429 限流冷却时间（秒，5–3600） |
 | `M365_TRANSIENT_THROTTLED_COOLDOWN_SECONDS` | `15` | 瞬时网络/WS 抖动冷却时间（秒，5–600） |
 | `M365_DAILY_LIMIT_COOLDOWN_HOURS` | `12` | 每日聊天限额冷却时间（小时，1–48，到期自动释放） |
@@ -340,7 +337,7 @@ services:
 | **限流 / 瞬时 / 每日限额冷却** | **`30` 秒 / `15` 秒 / `12`–`24` 小时** | 默认每日限额冷却 `12` 小时；若账号池充足且想减少次日探活开销，可调至 `18`–`24` 小时 |
 | **账号并发上限 (`accountConcurrencyLimit`)** | **`8`** | 单账号最大并发上游请求数 |
 | **场景与许可 (`scenario` / `licenseType`)** | `OfficeWebIncludedCopilot` / `Starter` | 对应标准 M365 订阅附带 Copilot；如有独立付费完整版许可证可按实际调整 |
-| **协议特性开关** | 建议开启：`enableSystemPromptOverride`、`enableDesignerImageGen4o`、`enableSydneyReconnect`、`disableCodeInterpreter`<br>建议关闭：`enableMemoryV2`、`enableDeepWork`、`enableComputerUse`、`enableRealtimeVoice`、`enableCodeCanvas` | 避免上游试验性沙盒/画布状态干扰网关工具路由与输出格式 |
+| **协议特性开关** | 建议开启：`enableSystemPromptOverride`、`enableSydneyReconnect`、`disableCodeInterpreter` | 仅保留精简后的必要开关（已彻底移除记忆 V2、深度工作、计算机操作、实时语音、Designer 图像 4o 与代码画布），避免上游沙盒干扰工具路由与输出格式 |
 | **日志级别 (`logLevel`)** | `info`（稳定后可改 `silent` / `error`） | 排障期保留 `info`，长期运行可降低磁盘 I/O |
 
 #### 2. 无状态防串话与激进清理策略
@@ -498,10 +495,7 @@ curl http://127.0.0.1:4141/v1/messages \
 | `/v1/chat/completions` | POST | 聊天补全（流式 / 工具调用） |
 | `/v1/responses` | POST | OpenAI Responses 协议 |
 | `/v1/messages` | POST | Anthropic Messages（需 `x-api-key` + `anthropic-version`） |
-| `/v1/images/generations` | POST | 同步图像生成 |
-| `/v1/images/edits` | POST | 图像编辑 |
-| `/v1/images/tasks` | POST | 创建异步图像生成任务（规避反代超时） |
-| `/v1/images/tasks/{id}` | GET | 查询异步图像任务状态与结果 |
+| `/v1/images/generations` · `/edits` · `/tasks` | GET / POST | 已停用：统一在本地立即返回 `400` 不支持生图功能 |
 | `/v1/sessions` | GET / POST | 查询会话绑定 / 按 `session_id` 查询或创建 |
 | `/v1/sessions/{id}` | DELETE | 解除会话绑定 |
 
@@ -512,7 +506,7 @@ curl http://127.0.0.1:4141/v1/messages \
 | `/api/admin/login` · `/logout` · `/session` | 管理端登录态 |
 | `/api/admin/change-password` | 修改管理员密码（首次登录强制） |
 | `/api/admin/keys` | API Key 管理（创建 / 列表 / 撤销） |
-| `/api/admin/models` · `/models/test` · `/models/sync` | 模型目录 / 单模型连通测试 / 模型同步 |
+| `/api/admin/models` · `/models/test` | 模型目录与映射 / 单模型连通测试 |
 | `/api/admin/settings` | 运行时设置查看与修改 |
 | `/api/admin/proxy-pool` | 代理池管理 |
 | `/api/metrics` | 网关 SLA 与请求健康指标 |

@@ -12,13 +12,13 @@ import (
 	"m365-copilot2api/internal/chathub"
 )
 
-func TestImageEndpointsReturnUnsupportedByDefault(t *testing.T) {
+func TestImageEndpointsReturnUnsupportedAlways(t *testing.T) {
 	s := &Server{}
 
 	t.Run("images_generations_explicit_flux3", func(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"flux-3","prompt":"a red apple"}`))
 		w := httptest.NewRecorder()
-		s.imageGenerations(w, r)
+		s.unsupportedImageEndpoint(w, r)
 		if w.Code != http.StatusBadRequest {
 			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 		}
@@ -30,7 +30,7 @@ func TestImageEndpointsReturnUnsupportedByDefault(t *testing.T) {
 	t.Run("images_generations_omitted_model", func(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"prompt":"a red apple"}`))
 		w := httptest.NewRecorder()
-		s.imageGenerations(w, r)
+		s.unsupportedImageEndpoint(w, r)
 		if w.Code != http.StatusBadRequest {
 			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 		}
@@ -54,7 +54,7 @@ func TestImageEndpointsReturnUnsupportedByDefault(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, "/v1/images/edits", &body)
 		r.Header.Set("Content-Type", writer.FormDataContentType())
 		w := httptest.NewRecorder()
-		s.imageEdits(w, r)
+		s.unsupportedImageEndpoint(w, r)
 		if w.Code != http.StatusBadRequest {
 			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 		}
@@ -66,12 +66,28 @@ func TestImageEndpointsReturnUnsupportedByDefault(t *testing.T) {
 	t.Run("images_tasks", func(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, "/v1/images/tasks", strings.NewReader(`{"model":"flux-4","prompt":"a red apple"}`))
 		w := httptest.NewRecorder()
-		s.createImageTask(w, r)
+		s.unsupportedImageEndpoint(w, r)
 		if w.Code != http.StatusBadRequest {
 			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 		}
 		if !strings.Contains(w.Body.String(), imageGenerationUnsupportedMsg) {
 			t.Fatalf("unexpected error body: %s", w.Body.String())
+		}
+	})
+
+	t.Run("images_task_status_get_and_method_not_allowed", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodGet, "/v1/images/tasks/task-1", nil)
+		w := httptest.NewRecorder()
+		s.unsupportedImageEndpoint(w, r)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), imageGenerationUnsupportedMsg) {
+			t.Fatalf("GET task status=%d body=%s", w.Code, w.Body.String())
+		}
+
+		rWrong := httptest.NewRequest(http.MethodGet, "/v1/images/generations", nil)
+		wWrong := httptest.NewRecorder()
+		s.unsupportedImageEndpoint(wWrong, rWrong)
+		if wWrong.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("GET generations status=%d body=%s", wWrong.Code, wWrong.Body.String())
 		}
 	})
 
@@ -120,41 +136,18 @@ func TestImageEndpointsReturnUnsupportedByDefault(t *testing.T) {
 	})
 }
 
-func TestImageGenerationOptInValidatesModelAndKeepsCatalogFocused(t *testing.T) {
-	t.Setenv("M365_ENABLE_IMAGE_GENERATION", "true")
-	s := &Server{}
-
-	// Unknown/chat models are rejected before hitting upstream even when opted in.
-	r := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"gpt-5.6-reasoning","prompt":"a red apple"}`))
-	w := httptest.NewRecorder()
-	s.imageGenerations(w, r)
-	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "does not support image generation") {
-		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
-	}
-
-	// Chat completions still rejects image models cleanly when opted in.
-	rc := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"flux-3","messages":[{"role":"user","content":"draw a cat"}]}`))
-	wc := httptest.NewRecorder()
-	s.openaiChat(wc, rc)
-	if wc.Code != http.StatusBadRequest || !strings.Contains(wc.Body.String(), "must use /v1/images/generations") {
-		t.Fatalf("status=%d body=%s", wc.Code, wc.Body.String())
-	}
-
-	// Catalog still exposes only gpt-5.6-reasoning.
+func TestChatRequestsApplyDisabledImageGenRuleAndKeepCatalogFocused(t *testing.T) {
 	if catalog := modelCatalog(); len(catalog) != 1 || catalog[0]["id"] != "gpt-5.6-reasoning" {
 		t.Fatalf("unexpected catalog: %#v", catalog)
 	}
-}
-
-func TestChatRequestsDisableImageGenByDefault(t *testing.T) {
 	cfg := runtimeSettings{LicenseType: "Starter", Scenario: "OfficeWebIncludedCopilot", FirstTokenTimeoutSeconds: 40}
-	routerReq := buildRouterRequest("route", "magic", oaiReq{}, cfg, chathubLocale{Locale: "zh-cn"})
-	if !routerReq.DisableImageGen {
-		t.Fatal("expected DisableImageGen=true on router request when image generation is disabled")
+	routerReq := buildRouterRequest("route", "Gpt_5_6_Reasoning", oaiReq{}, cfg, chathubLocale{Locale: "zh-cn"})
+	if routerReq.Tone != "Gpt_5_6_Reasoning" {
+		t.Fatalf("unexpected router tone: %q", routerReq.Tone)
 	}
-	answerReq := buildAnswerRequest("[user]\nhi", "magic", oaiReq{}, agentLedger{}, "router", "", cfg, chathub.FeatureFlags{}, chathubLocale{}, false)
-	if !answerReq.DisableImageGen {
-		t.Fatal("expected DisableImageGen=true on answer request when image generation is disabled")
+	answerReq := buildAnswerRequest("[user]\nhi", "Gpt_5_6_Reasoning", oaiReq{}, agentLedger{}, "router", "", cfg, chathub.FeatureFlags{}, chathubLocale{}, false)
+	if answerReq.Tone != "Gpt_5_6_Reasoning" {
+		t.Fatalf("unexpected answer tone: %q", answerReq.Tone)
 	}
 	rulePrompt := applyDisabledImageGenRule("[user]\n生成图片 大海的风景")
 	if !strings.Contains(rulePrompt, "IMAGE GENERATION RULE:") {
@@ -302,11 +295,6 @@ func TestDisabledImageGenerationFastPathAndFalsePositiveGuards(t *testing.T) {
 				t.Fatalf("answer=%q missing %q", ans, tc.wantSub)
 			}
 		})
-	}
-
-	t.Setenv("M365_ENABLE_IMAGE_GENERATION", "true")
-	if ans, ok := disabledImageGenerationAnswer([]oaiMsg{{Role: "user", Content: "生成图片 大海的风景"}}); ok || ans != "" {
-		t.Fatalf("expected fast path disabled when M365_ENABLE_IMAGE_GENERATION=true, got (%q, %t)", ans, ok)
 	}
 }
 

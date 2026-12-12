@@ -338,7 +338,7 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 		writeResponsesError(w, 400, "invalid_request_error", err.Error())
 		return
 	}
-	if msg, rejected := imageModelRejectionMessage(body.Model, "responses"); rejected {
+	if msg, rejected := imageModelRejectionMessage(body.Model); rejected {
 		writeResponsesError(w, http.StatusBadRequest, "invalid_request_error", msg)
 		return
 	}
@@ -543,7 +543,7 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicError(w, 400, "invalid_request_error", err.Error())
 		return
 	}
-	if msg, rejected := imageModelRejectionMessage(body.Model, "messages"); rejected {
+	if msg, rejected := imageModelRejectionMessage(body.Model); rejected {
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", msg)
 		return
 	}

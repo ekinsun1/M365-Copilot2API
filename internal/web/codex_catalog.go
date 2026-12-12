@@ -4,16 +4,9 @@ package web
 
 import (
 	"fmt"
-	"io"
-	"log"
-	"net/http"
 	"os"
-	"regexp"
-	"sort"
 	"strconv"
 	"strings"
-	"sync"
-	"time"
 )
 
 type modelLimits struct{ ContextWindow, MaxInputTokens, MaxOutputTokens int }
@@ -132,80 +125,14 @@ func validUpstreamTone(tone string) bool {
 func knownUpstreamTones() []string {
 	return []string{
 		"Gpt_5_6_Reasoning",
-		"Magic", "Chat", "Reasoning",
-		"Gpt_5_6_Chat",
-		"Grok_Auto", "Muse_Spark", "Critique",
-		"Claude_Sonnet", "Claude_Sonnet_Reasoning",
 	}
 }
 
-var (
-	dynamicTones []string
-	dynamicMu    sync.RWMutex
-	dynamicAt    time.Time
-)
-
 func liveUpstreamTones() []string {
-	dynamicMu.RLock()
-	if dynamicAt.IsZero() || time.Since(dynamicAt) > 24*time.Hour {
-		dynamicMu.RUnlock()
-		go syncUpstreamTones()
-		dynamicMu.RLock()
-	}
-	t := dynamicTones
-	dynamicMu.RUnlock()
-	if len(t) > 0 {
-		return t
-	}
 	return knownUpstreamTones()
 }
 
-func syncUpstreamTones() {
-	tones := fetchUpstreamTones()
-	if len(tones) == 0 {
-		return
-	}
-	dynamicMu.Lock()
-	dynamicTones = tones
-	dynamicAt = time.Now()
-	dynamicMu.Unlock()
-	log.Printf("synced %d upstream tones from CDN bundle", len(tones))
-}
-
-func fetchUpstreamTones() []string {
-	client := &http.Client{Timeout: 30 * time.Second}
-	pageURL := "https://m365.cloud.microsoft/"
-	resp, err := client.Get(pageURL)
-	if err != nil {
-		return nil
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	resp.Body.Close()
-	re := regexp.MustCompile(`main\.[a-f0-9]{8}\.js`)
-	m := re.FindString(string(body))
-	if m == "" {
-		return nil
-	}
-	bundleURL := "https://res.public.onecdn.static.microsoft/midgard/versionless-v2/" + m
-	resp2, err := client.Get(bundleURL)
-	if err != nil {
-		return nil
-	}
-	bundle, _ := io.ReadAll(io.LimitReader(resp2.Body, 4<<20))
-	resp2.Body.Close()
-	toneRe := regexp.MustCompile(`(?:Gpt_[0-9]+_[A-Za-z0-9_]+|Claude_[A-Za-z0-9_]+|Grok_[A-Za-z0-9_]+|Muse_Spark|Critique|Magic|Chat|Reasoning)`)
-	matches := toneRe.FindAllString(string(bundle), -1)
-	seen := map[string]bool{}
-	for _, t := range matches {
-		seen[t] = true
-	}
-	result := make([]string, 0, len(seen))
-	for t := range seen {
-		result = append(result, t)
-	}
-	sort.Strings(result)
-	return result
-}
+func syncUpstreamTones() {}
 
 func configuredModelMapping(model string, mappings []modelMapping) (modelMapping, bool) {
 	model = strings.ToLower(strings.TrimSpace(model))

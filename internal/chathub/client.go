@@ -31,8 +31,6 @@ var ErrDailyChatLimit = errors.New("upstream daily chat limit reached")
 
 var ErrEmptyCompletion = errors.New("upstream returned empty completion; tone may be unavailable for this tenant")
 
-var ErrImageLimit = errors.New("upstream image generation daily limit reached")
-
 var ErrOffensiveContent = errors.New("upstream content policy flagged as offensive")
 
 var ErrFirstTokenTimeout = errors.New("upstream first text token timeout")
@@ -286,7 +284,7 @@ func minInt(a, b int) int {
 
 const (
 	rs          = "\x1e"
-	defaultTone = "Magic"
+	defaultTone = "Gpt_5_6_Reasoning"
 	wsBase      = "wss://substrate.office.com/m365Copilot/Chathub"
 	// maxAttachments bounds per-request remote downloads: each image is
 	// base64-encoded and held in memory alongside the multipart body.
@@ -294,8 +292,8 @@ const (
 	maxAttachmentMiB = 10
 )
 
-// Variants mirrored from the verified browser / Python probe.
-const variants = "EnableMcpServerWidgets,feature.EnableMcpServerWidgets,feature.EnableLuForChatCIQ,feature.enableChatCIQPlugin,EnableRequestPlugins,feature.EnableSensitivityLabels,EnableUnsupportedUrlDetector,feature.IsCustomEngineCopilotEnabled,feature.bizchatfluxv3,feature.enablechatpages,feature.enableCodeCanvas,feature.turnOnDARecommendation,feature.IsStreamingModeInChatRequestEnabled,IncludeSourceAttributionsConcise,SkipPublishEmptyMessage,feature.EnableDeduplicatingSourceAttributions,Enable3PActionProgressMessages,feature.enableClientWebRtc,feature.EnableMeetingRecapOfSeriesMeetingWithCiq,feature.EnableReferencesListCompleteSignal,feature.StorageMessageSplitDisabled,feature.cwcallowedos,feature.disabledisallowedmsgs,feature.enableCitationsForSynthesisData,feature.enableGenerateGraphicArtOptionsSet,cdximagen,feature.EnableUpdatedUXForConfirmationDialog,feature.EnableClientFileURLSupportForOfficeWebPaidCopilot,feature.EnableDesignEditorImageGrounding,feature.EnableDesignerEditor,feature.OfficeWebToHelix,feature.OfficeDesktopToHelix,feature.M365TeamsHubToHelix,feature.OwaHubToHelix,feature.MonarchHubToHelix,feature.Win32OutlookHubToHelix,feature.MacOutlookHubToHelix,Agt_bizchat_enableGpt5ForHelix,feature.EnableImageGenInsufficientTokensThrottled,feature.EnableImageGenSystemCapacityThrottled,feature.EnableConversationShareApis,feature.IsCitationsReferencesOutputEnabled,feature.enableDeltaStreamingForReferences,feature.enableIncludeReferencesInDeltaResponse,feature.enablereferencesforagents,feature.EnableMergingPureDeltas,feature.EnableRemoveStreamingMode,feature.EnableCodeInterpreterConversion,agt_module_attr_enableReferencesForCodeInterpreter,agt_module_enableCodeInterpreterHallucinatedUrlFilter,SingletonEnvOn,cdxenablefccinmainline,EnableComposeWidget,feature.EnableContentApiandDocTypeHtmlInRichAnswers,cdxgrounding_api_v2_rich_web_answers_reference_bottom_force,cdxenablerenderforisocomp,feature.EnableSkipRehydrationForSpeCIdImages,feature.EnablePersonalization,feature.EnableBase64DataInMessageAnnotations,feature.EnableSkipEmittingMessageOnFlush,feature.EnableRemoveEmptySourceAttributions,agt_researcheragent_enableMemoryRead"
+// Variants mirrored from the verified browser / Python probe (image generation and retired experimental canvas flags omitted).
+const variants = "EnableMcpServerWidgets,feature.EnableMcpServerWidgets,feature.EnableLuForChatCIQ,feature.enableChatCIQPlugin,EnableRequestPlugins,feature.EnableSensitivityLabels,EnableUnsupportedUrlDetector,feature.IsCustomEngineCopilotEnabled,feature.enablechatpages,feature.turnOnDARecommendation,feature.IsStreamingModeInChatRequestEnabled,IncludeSourceAttributionsConcise,SkipPublishEmptyMessage,feature.EnableDeduplicatingSourceAttributions,Enable3PActionProgressMessages,feature.enableClientWebRtc,feature.EnableMeetingRecapOfSeriesMeetingWithCiq,feature.EnableReferencesListCompleteSignal,feature.StorageMessageSplitDisabled,feature.cwcallowedos,feature.disabledisallowedmsgs,feature.enableCitationsForSynthesisData,feature.EnableUpdatedUXForConfirmationDialog,feature.EnableClientFileURLSupportForOfficeWebPaidCopilot,feature.OfficeWebToHelix,feature.OfficeDesktopToHelix,feature.M365TeamsHubToHelix,feature.OwaHubToHelix,feature.MonarchHubToHelix,feature.Win32OutlookHubToHelix,feature.MacOutlookHubToHelix,Agt_bizchat_enableGpt5ForHelix,feature.EnableConversationShareApis,feature.IsCitationsReferencesOutputEnabled,feature.enableDeltaStreamingForReferences,feature.enableIncludeReferencesInDeltaResponse,feature.enablereferencesforagents,feature.EnableMergingPureDeltas,feature.EnableRemoveStreamingMode,feature.EnableCodeInterpreterConversion,agt_module_attr_enableReferencesForCodeInterpreter,agt_module_enableCodeInterpreterHallucinatedUrlFilter,SingletonEnvOn,cdxenablefccinmainline,EnableComposeWidget,feature.EnableContentApiandDocTypeHtmlInRichAnswers,cdxgrounding_api_v2_rich_web_answers_reference_bottom_force,cdxenablerenderforisocomp,feature.EnablePersonalization,feature.EnableBase64DataInMessageAnnotations,feature.EnableSkipEmittingMessageOnFlush,feature.EnableRemoveEmptySourceAttributions,agt_researcheragent_enableMemoryRead"
 
 type Account struct {
 	AccessToken string
@@ -314,7 +312,6 @@ type Request struct {
 	MCPServerURL           string
 	DisableWebSearch       bool
 	DisableCodeInterpreter bool
-	DisableImageGen        bool
 	Started                bool
 	ConversationSignature string
 	PreviousMessages      []ContextMessage
@@ -332,13 +329,7 @@ type Request struct {
 }
 
 type FeatureFlags struct {
-	MemoryV2             bool
-	DeepWork             bool
-	ComputerUse          bool
-	RealtimeVoice        bool
 	SystemPromptOverride bool
-	DesignerImageGen4o   bool
-	CodeCanvas           bool
 	SydneyReconnect      bool
 }
 
@@ -382,7 +373,6 @@ type Result struct {
 	RawResult                 string
 	Events                    []json.RawMessage
 	Normalized                []Event
-	Images                    []string
 	Offense                   string
 	Scores                    []Score
 	ConversationTransferToken string
@@ -520,7 +510,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		}
 	}
 	requestID := uuid.NewString()
-	wsURL, err := BuildWSURLWithFlags(acc, req.SessionID, req.ConversationID, requestID, req.LicenseType, req.Scenario, req.DisableMemory, req.DisableImageGen)
+	wsURL, err := BuildWSURLWithOptions(acc, req.SessionID, req.ConversationID, requestID, req.LicenseType, req.Scenario, req.DisableMemory)
 	if err != nil {
 		return Result{}, err
 	}
@@ -555,7 +545,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 					warmReqID := uuid.NewString()
 					warmSID := uuid.NewString()
 					warmCID := uuid.NewString()
-					warmURL, _ := BuildWSURLWithFlags(acc, warmSID, warmCID, warmReqID, req.LicenseType, req.Scenario, false, req.DisableImageGen)
+					warmURL, _ := BuildWSURLWithOptions(acc, warmSID, warmCID, warmReqID, req.LicenseType, req.Scenario, false)
 					c.Pool.Warm(warmCtx, acc, warmURL)
 				}()
 			}
@@ -624,7 +614,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 				warmReqID := uuid.NewString()
 				warmSID := uuid.NewString()
 				warmCID := uuid.NewString()
-				warmURL, _ := BuildWSURLWithFlags(acc, warmSID, warmCID, warmReqID, req.LicenseType, req.Scenario, req.DisableMemory, req.DisableImageGen)
+				warmURL, _ := BuildWSURLWithOptions(acc, warmSID, warmCID, warmReqID, req.LicenseType, req.Scenario, req.DisableMemory)
 				c.Pool.Warm(warmCtx, acc, warmURL)
 			}()
 		}
@@ -753,13 +743,6 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 			strings.Contains(t, "too many requests") ||
 			strings.Contains(t, "please retry") && strings.Contains(t, "later")
 	}
-	imageLimitDetected := func(text string) bool {
-		if !quickGuard(text) {
-			return false
-		}
-		t := strings.ToLower(text)
-		return strings.Contains(t, "无法生成更多图像") || strings.Contains(t, "unable to generate more images") || strings.Contains(t, "cannot generate more images today")
-	}
 	contentPolicyDetected := func(text string) bool {
 		if !quickGuard(text) {
 			return false
@@ -784,9 +767,6 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		}
 		if streamed.Len() == 0 && IsDailyChatLimitNotice(snapshot) {
 			return ErrDailyChatLimit
-		}
-		if imageLimitDetected(snapshot) {
-			return ErrImageLimit
 		}
 		if rateLimited(snapshot) {
 			return ErrRateLimitNotice
@@ -1118,10 +1098,6 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 							returnConn = false
 							return Result{}, ErrDailyChatLimit
 						}
-						if imageLimitDetected(rawResult) {
-							returnConn = false
-							return Result{}, ErrImageLimit
-						}
 						if rateLimited(rawResult) {
 							returnConn = false
 							return Result{}, ErrRateLimitNotice
@@ -1138,10 +1114,6 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 							if IsDailyChatLimitNotice(final) {
 								returnConn = false
 								return Result{}, ErrDailyChatLimit
-							}
-							if imageLimitDetected(final) {
-								returnConn = false
-								return Result{}, ErrImageLimit
 							}
 							if rateLimited(final) {
 								returnConn = false
@@ -1194,10 +1166,6 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 					returnConn = false
 					return Result{}, ErrDailyChatLimit
 				}
-				if imageLimitDetected(text) {
-					returnConn = false
-					return Result{}, ErrImageLimit
-				}
 				if rateLimited(text) {
 					returnConn = false
 					return Result{}, ErrRateLimitNotice
@@ -1238,7 +1206,6 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 					RawResult:                 rawResult,
 					Events:                    events,
 					Normalized:                NormalizeEvents(events),
-					Images:                    imageURLs(events),
 					Timestamps:                ts,
 				}
 				return result, nil
@@ -1281,36 +1248,10 @@ func finalizeText(streamedText, final string, skipped int, emit func(string) err
 }
 
 func BuildWSURL(acc Account, sessionID, conversationID, requestID, licenseType, scenario string) (string, error) {
-	return BuildWSURLWithFlags(acc, sessionID, conversationID, requestID, licenseType, scenario, false, false)
+	return BuildWSURLWithOptions(acc, sessionID, conversationID, requestID, licenseType, scenario, false)
 }
 
 func BuildWSURLWithOptions(acc Account, sessionID, conversationID, requestID, licenseType, scenario string, disableMemory bool) (string, error) {
-	return BuildWSURLWithFlags(acc, sessionID, conversationID, requestID, licenseType, scenario, disableMemory, false)
-}
-
-func buildVariants(disableImageGen bool) string {
-	if !disableImageGen {
-		return variants
-	}
-	parts := strings.Split(variants, ",")
-	kept := make([]string, 0, len(parts))
-	for _, p := range parts {
-		switch p {
-		case "feature.bizchatfluxv3",
-			"feature.enableGenerateGraphicArtOptionsSet",
-			"cdximagen",
-			"feature.EnableDesignerEditor",
-			"feature.EnableDesignEditorImageGrounding",
-			"feature.EnableImageGenInsufficientTokensThrottled",
-			"feature.EnableImageGenSystemCapacityThrottled":
-			continue
-		}
-		kept = append(kept, p)
-	}
-	return strings.Join(kept, ",")
-}
-
-func BuildWSURLWithFlags(acc Account, sessionID, conversationID, requestID, licenseType, scenario string, disableMemory, disableImageGen bool) (string, error) {
 	q := url.Values{}
 	q.Set("chatsessionid", requestID)
 	q.Set("clientrequestid", requestID)
@@ -1318,7 +1259,7 @@ func BuildWSURLWithFlags(acc Account, sessionID, conversationID, requestID, lice
 	q.Set("X-SessionId", sessionID)
 	q.Set("ConversationId", conversationID)
 	q.Set("access_token", acc.AccessToken)
-	q.Set("variants", buildVariants(disableImageGen))
+	q.Set("variants", variants)
 	// source must keep quotes like the browser probe
 	q.Set("source", `"officeweb"`)
 	q.Set("product", "Office")
@@ -1610,14 +1551,10 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 		break
 	}
 	disableCI := shouldDisableCodeInterpreter(req)
-	disableIG := req.DisableImageGen
 	optionsSets := []any{
 		"search_result_progress_messages_with_search_queries",
 		"update_textdoc_response_after_streaming",
 		"deepleo_networking_timeout_10minutes_canmore",
-	}
-	if !disableIG {
-		optionsSets = append(optionsSets, "cwc_flux_image")
 	}
 	if !disableCI {
 		optionsSets = append(optionsSets,
@@ -1639,27 +1576,8 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 			"cwc_fileupload_odb",
 		)
 	}
-	if req.FeatureFlags.MemoryV2 {
-		optionsSets = append(optionsSets, "update_memory_plugin", "add_custom_instructions")
-	}
-	if !disableIG {
-		optionsSets = append(optionsSets,
-			"cwc_flux_v3",
-			"flux_v3_progress_messages",
-		)
-	}
 	optionsSets = append(optionsSets,
 		"enable_batch_token_processing",
-	)
-	if !disableIG {
-		optionsSets = append(optionsSets,
-			"enable_gg_gpt",
-			"flux_v3_references",
-			"flux_v3_references_entities",
-			"flux_v3_references_ci",
-		)
-	}
-	optionsSets = append(optionsSets,
 		"add_filestore_filetype",
 	)
 	if !disableCI {
@@ -1668,34 +1586,9 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 			"cdxcwc_code_interpreter_hallucinated_url_filter",
 		)
 	}
-	if !disableIG {
-		optionsSets = append(optionsSets,
-			"flux_v3_image_gen_enable_dimensions",
-			"flux_v3_image_gen_enable_non_watermarked_storage",
-			"flux_v3_image_gen_enable_icon_dimensions",
-			"flux_v3_image_gen_enable_system_text_with_params",
-			"flux_v3_image_gen_enable_designer_dimensions_meta_prompting_in_system_prompts",
-			"flux_v3_image_gen_enable_story",
-		)
-	}
 	optionsSets = append(optionsSets, "rich_responses")
-	if !disableCI && req.FeatureFlags.DeepWork {
-		optionsSets = append(optionsSets, "enable_deep_work")
-	}
-	if !disableCI && req.FeatureFlags.ComputerUse {
-		optionsSets = append(optionsSets, "enable_computer_use")
-	}
-	if req.FeatureFlags.RealtimeVoice {
-		optionsSets = append(optionsSets, "enable_realtime_voice")
-	}
 	if req.FeatureFlags.SystemPromptOverride {
 		optionsSets = append(optionsSets, "enable_system_prompt_override")
-	}
-	if !disableIG && req.FeatureFlags.DesignerImageGen4o {
-		optionsSets = append(optionsSets, "enable_designer_image_gen_4o")
-	}
-	if !disableCI && req.FeatureFlags.CodeCanvas {
-		optionsSets = append(optionsSets, "feature.enableCodeCanvas")
 	}
 	if req.FeatureFlags.SydneyReconnect {
 		optionsSets = append(optionsSets, "enable_sydney_reconnect")
@@ -1705,11 +1598,6 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 		"InternalLoaderMessage", "Progress", "GeneratedCode",
 		"RenderCardRequest", "AdsQuery", "SemanticSerp",
 		"GenerateContentQuery",
-	}
-	if !disableIG {
-		allowedMessageTypes = append(allowedMessageTypes, "GenerateGraphicArt")
-	}
-	allowedMessageTypes = append(allowedMessageTypes,
 		"SearchQuery",
 		"ConfirmationCard", "AuthError", "DeveloperLogs",
 		"TriggerPlugin", "HintInvocation", "MemoryUpdate",
@@ -1717,7 +1605,7 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 		"ResumeUserInputRequest", "TriggerUserInputRequest",
 		"EscapeHatch", "TriggerPluginAuth", "ResumePluginAuth",
 		"SideBySide", "ReferencesListComplete", "SwitchRespondingEndpoint",
-	)
+	}
 	chat := map[string]any{
 		"arguments": []any{
 			map[string]any{

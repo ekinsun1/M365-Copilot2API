@@ -66,8 +66,7 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request) {
 	streamSettings := s.settings.get()
 	req := chathub.Request{
 		Text: applyDisabledImageGenRule(text), Tone: body.Tone, ConversationID: body.ConversationID, SessionID: body.SessionID, Attachments: body.Attachments,
-		DisableImageGen: !imageGenerationEnabled(),
-		LicenseType:     streamSettings.LicenseType, Scenario: streamSettings.Scenario,
+		LicenseType: streamSettings.LicenseType, Scenario: streamSettings.Scenario,
 		ConversationSignature: body.ConversationSignature, PreviousMessages: body.PreviousMessages, ConnectedFederatedIDs: body.ConnectedFederatedIDs,
 		FeatureFlags: s.featureFlags(),
 	}
@@ -99,9 +98,6 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request) {
 				err = err2
 				continue
 			}
-			if errors.Is(err2, chathub.ErrImageLimit) && s.accountPool != nil {
-				s.accountPool.MarkImageLimited(next.ID)
-			}
 			err = err2
 			acc = next
 			break
@@ -112,9 +108,6 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
-		if errors.Is(err, chathub.ErrImageLimit) && s.accountPool != nil {
-			s.accountPool.MarkImageLimited(acc.ID)
-		}
 		s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
 		if isThrottledForFailover(err) {
 			s.writeFailoverExhausted(w, []string{acc.ID})
@@ -268,23 +261,8 @@ func remainingAllowances(throttling any) map[string]int {
 	return remaining
 }
 
-func applyMeteringCooldown(pool *accountHealth, accountID string, meterError string) {
-	if pool == nil || accountID == "" || meterError == "" {
-		return
-	}
-	switch meterError {
-	case "ImageGenInsufficientTokensThrottled":
-		pool.MarkImageGenTokensThrottled(accountID)
-		log.Printf("[metering] account=%s imageGenCooldownUntil=next_midnight_utc", accountID)
-	case "ImageGenSystemCapacityThrottled":
-		pool.MarkImageGenSystemThrottled(accountID)
-		log.Printf("[metering] account=%s imageGenSystemCooldown=30m", accountID)
-	}
-}
-
 // applyResultMetering 统一处理一轮聊天结果的 throttling/metering：
-// 更新配额计数、触发图片能力冷却、记录剩余额度趋势。主路径与 stream 路径共用，
-// 避免只有 /api/chat/stream 生效而 /v1/chat/completions 漏掉风控信号。
+// 更新配额计数与记录剩余额度趋势。主路径与 stream 路径共用。
 func (s *Server) applyResultMetering(accountID string, res chathub.Result) {
 	if s.accountPool == nil {
 		return
@@ -301,7 +279,6 @@ func (s *Server) applyResultMetering(accountID string, res chathub.Result) {
 		return
 	}
 	mErr, hasAccess := ParseMetering(accountID, json.RawMessage(miRaw))
-	applyMeteringCooldown(s.accountPool, accountID, mErr)
 	if remaining := remainingAllowances(res.Throttling); len(remaining) > 0 {
 		log.Printf("[metering] account=%s remainingAllowance=%v", accountID, remaining)
 	}

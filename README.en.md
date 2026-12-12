@@ -72,7 +72,7 @@ The project ships with a complete web admin console covering account authorizati
 | Usage & SLA metrics | Aggregated by key / account / model / endpoint (`usage.jsonl`), plus `/api/metrics` SLA endpoint |
 | Cache-hit statistics | Hit-rate and token-savings dashboard |
 | Multimodal input | Supports image attachments (base64 data URL / https URL), with automatic M365 upload and message-annotation injection |
-| Image generation | `/v1/images/generations`, `/v1/images/edits`, and async `/v1/images/tasks` (disabled by default to fail fast with an unsupported message without burning upstream calls; opt in via `M365_ENABLE_IMAGE_GENERATION=true`) |
+| Image generation (disabled) | Upstream image-generation plumbing, image models, and related flags are removed; calls to `/v1/images/*`, image model IDs, or direct image-generation prompts immediately return/reply locally with "image generation is not supported" without hitting upstream (image upload/vision input remains intact) |
 | Web console | Modernized React console (light/dark theme toggle, live version/commit display) for managing account cooldowns, keys, proxy pool, models, conversations, and logs |
 
 ## Recent Core Fixes & Hardening (Fork Enhancements)
@@ -95,10 +95,10 @@ Compared to the upstream baseline, this fork includes the following stability an
    - Needle-in-a-haystack verification on `gpt-5.6-reasoning` confirms `128K`–`512K` works reliably with zero truncation, whereas `1M` (~4.9 MB WS frame) is dropped immediately by the upstream WebSocket edge — setting `M365_CONTEXT_WINDOW` between `128000` and `512000` is recommended.
 5. **Comprehensive Output Sanitization**:
    - Strips upstream citation tokens (including orphaned markers after truncation) and paired entity markup tags across all scripts, multi-word names with spaces/symbols (`<Vals AI>`, `<Responses API>`, `<Agents API>`), and split streaming chunks, while keeping code generics (`List<String>`), URLs (`<https://...>`), and comparisons intact.
-6. **Focused Model Catalog, Async Images & Multi-Arch CI/CD**:
-   - Streamlines the built-in catalog to `gpt-5.6-reasoning` (custom `modelMappings` remain configurable in the console);
-   - Adds `/v1/images/tasks` async image tasks and `/api/metrics` SLA telemetry;
-   - Ships `Dockerfile`, `docker-compose.yml`, and GitHub Actions workflows for automated testing and multi-arch GHCR images (`linux/amd64`, `linux/arm64`).
+6. **Model/Flag Streamlining, Instant Image-Gen Refusal & Multi-Arch CI/CD**:
+   - Streamlines both the built-in model catalog and upstream tones strictly to `gpt-5.6-reasoning` / `Gpt_5_6_Reasoning`, removing retired models (custom `modelMappings` remain configurable in the console);
+   - Completely removes upstream image-generation plumbing (`Designer Image 4o`, `ImageTimeoutSeconds`) and unused experimental flags (`Memory V2`, `Deep Work`, `Computer Use`, `Realtime Voice`, `Code Canvas`), while immediately rejecting `/v1/images/*`, retired image models, and direct image-generation prompts locally without burning upstream turns or waiting on timeouts (multimodal image upload/vision remains intact);
+   - Adds `/api/metrics` SLA telemetry, `Dockerfile`, `docker-compose.yml`, and GitHub Actions workflows for automated testing and multi-arch GHCR images (`linux/amd64`, `linux/arm64`).
 
 ## Architecture
 
@@ -200,7 +200,6 @@ services:
       M365_ADMIN_PASSWORD_BOOTSTRAP_FILE: /run/secrets/m365_admin_password
       M365_CHAT_TIMEOUT_SECONDS: "300"
       M365_FIRST_TOKEN_TIMEOUT_SECONDS: "40"
-      M365_IMAGE_TIMEOUT_SECONDS: "150"
       # Recommended production settings: enable identity/output sanitization, router mode, and disable built-in sandbox
       M365_PUBLIC_IDENTITY_POLICY: "${M365_PUBLIC_IDENTITY_POLICY:-true}"
       M365_TOOL_PLANNING_MODE: "router"
@@ -292,8 +291,6 @@ Cloud conversations are treated as "cache entries": a session hit automatically 
 | `M365_MAX_OUTPUT_TOKENS` | `16384` | Max output tokens |
 | `M365_CHAT_TIMEOUT_SECONDS` | `120` | Chat timeout in seconds (`300` recommended for deep reasoning / heavy Agents) |
 | `M365_FIRST_TOKEN_TIMEOUT_SECONDS` | `40` | First-token timeout in seconds (15–600; triggers failover retry on timeout) |
-| `M365_IMAGE_TIMEOUT_SECONDS` | `150` | Image-processing timeout (seconds) |
-| `M365_ENABLE_IMAGE_GENERATION` | `false` | Opt-in image-generation switch; disabled by default (`/v1/images/*` and image models return 400 unsupported immediately); set `true` if accounts have upstream image entitlement |
 | `M365_RATE_LIMIT_COOLDOWN_SECONDS` | `30` | General 429 rate-limit cooldown in seconds (5–3600) |
 | `M365_TRANSIENT_THROTTLED_COOLDOWN_SECONDS` | `15` | Transient network/WS error cooldown in seconds (5–600) |
 | `M365_DAILY_LIMIT_COOLDOWN_HOURS` | `12` | Daily chat limit cooldown in hours (1–48; auto-releases on expiry) |
@@ -338,7 +335,7 @@ Below is a verified stable configuration for multi-account pools, Agent tool cal
 | **Rate / Transient / Daily-Limit Cooldown** | **`30s` / `15s` / `12–24h`** | Daily chat limit cooldown defaults to `12` hours; set `18–24` hours with larger pools to minimize next-day probe failovers |
 | **Account Concurrency Limit (`accountConcurrencyLimit`)** | **`8`** | Max concurrent upstream calls per account |
 | **Scenario & License (`scenario` / `licenseType`)** | `OfficeWebIncludedCopilot` / `Starter` | Matches standard M365 included Copilot plans; adjust if using full paid Copilot licenses |
-| **Feature Flags** | Enable: `enableSystemPromptOverride`, `enableDesignerImageGen4o`, `enableSydneyReconnect`, `disableCodeInterpreter`<br>Disable: `enableMemoryV2`, `enableDeepWork`, `enableComputerUse`, `enableRealtimeVoice`, `enableCodeCanvas` | Prevents upstream experimental sandbox/canvas modes from interfering with tool routing and output format |
+| **Feature Flags** | Enable: `enableSystemPromptOverride`, `enableSydneyReconnect`, `disableCodeInterpreter` | Only active core flags remain (unused flags `enableMemoryV2`, `enableDeepWork`, `enableComputerUse`, `enableRealtimeVoice`, `enableDesignerImageGen4o`, and `enableCodeCanvas` have been removed) to keep upstream sandbox/experimental state from interfering with tool routing |
 | **Log Level (`logLevel`)** | `info` (or `silent` / `error` in steady state) | Use `info` while debugging; lower in production to reduce disk I/O |
 
 #### 2. Stateless Anti-Pollution & Aggressive Cleanup
@@ -496,10 +493,7 @@ Cloud conversations are treated as "cache entries": **a session hit = refresh th
 | `/v1/chat/completions` | POST | Chat completion (streaming / tool calls) |
 | `/v1/responses` | POST | OpenAI Responses protocol |
 | `/v1/messages` | POST | Anthropic Messages (requires `x-api-key` + `anthropic-version`) |
-| `/v1/images/generations` | POST | Synchronous image generation |
-| `/v1/images/edits` | POST | Image editing |
-| `/v1/images/tasks` | POST | Create an asynchronous image-generation task |
-| `/v1/images/tasks/{id}` | GET | Poll asynchronous image task status & result |
+| `/v1/images/generations` · `/edits` · `/tasks` | GET / POST | Disabled: always fails fast locally with `400` image-generation unsupported |
 | `/v1/sessions` | GET / POST | Query session bindings / query or create by `session_id` |
 | `/v1/sessions/{id}` | DELETE | Unbind a session |
 
@@ -510,7 +504,7 @@ Cloud conversations are treated as "cache entries": **a session hit = refresh th
 | `/api/admin/login` · `/logout` · `/session` | Admin login session |
 | `/api/admin/change-password` | Change admin password (mandatory on first login) |
 | `/api/admin/keys` | API key management (create / list / revoke) |
-| `/api/admin/models` · `/models/test` · `/models/sync` | Model catalog / single-model connectivity test / model sync |
+| `/api/admin/models` · `/models/test` | Model catalog & mappings / single-model connectivity test |
 | `/api/admin/settings` | View and modify runtime settings |
 | `/api/admin/proxy-pool` | Proxy pool management |
 | `/api/metrics` | Gateway SLA and request health metrics |

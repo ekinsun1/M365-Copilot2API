@@ -40,9 +40,8 @@ func toStringSlice(t *testing.T, v any) []string {
 
 func TestChatPayloadDisablesSandboxOnToolAndRouterTurns(t *testing.T) {
 	flags := FeatureFlags{
-		DeepWork:    true,
-		ComputerUse: true,
-		CodeCanvas:  true,
+		SystemPromptOverride: true,
+		SydneyReconnect:      true,
 	}
 	sandboxFlags := []string{
 		"cwc_code_interpreter",
@@ -54,9 +53,6 @@ func TestChatPayloadDisablesSandboxOnToolAndRouterTurns(t *testing.T) {
 		"cwc_fileupload_odb",
 		"cwc_code_interpreter_citation_sourceannotations",
 		"cdxcwc_code_interpreter_hallucinated_url_filter",
-		"enable_deep_work",
-		"enable_computer_use",
-		"feature.enableCodeCanvas",
 	}
 
 	assertNoSandbox := func(name string, req Request) {
@@ -91,9 +87,14 @@ func TestChatPayloadDisablesSandboxOnToolAndRouterTurns(t *testing.T) {
 
 	normalArg := extractChatArg(t, chatPayload(Request{Text: "hello", FeatureFlags: flags}, "req-2", true))
 	normalOpts := strings.Join(toStringSlice(t, normalArg["optionsSets"]), ",")
-	for _, expected := range []string{"cwc_code_interpreter", "enable_deep_work", "enable_computer_use", "feature.enableCodeCanvas"} {
+	for _, expected := range []string{"cwc_code_interpreter", "enable_system_prompt_override", "enable_sydney_reconnect"} {
 		if !strings.Contains(normalOpts, expected) {
 			t.Fatalf("normal request missing expected optionSet %q", expected)
+		}
+	}
+	for _, removed := range []string{"update_memory_plugin", "enable_deep_work", "enable_computer_use", "enable_realtime_voice", "enable_designer_image_gen_4o", "feature.enableCodeCanvas"} {
+		if strings.Contains(normalOpts, removed) {
+			t.Fatalf("normal request leaked removed feature flag %q", removed)
 		}
 	}
 }
@@ -203,11 +204,9 @@ func TestToolProtocolPromptNeutralAndActiveWithBingSearch(t *testing.T) {
 	}
 }
 
-func TestChatPayloadAndWSURLStripImageGenWhenDisabled(t *testing.T) {
+func TestChatPayloadAndWSURLAlwaysStripImageGen(t *testing.T) {
 	arg := extractChatArg(t, chatPayload(Request{
-		Text:            "生成图片 大海的风景",
-		DisableImageGen: true,
-		FeatureFlags:    FeatureFlags{DesignerImageGen4o: true},
+		Text: "生成图片 大海的风景",
 	}, "req-img-off", true))
 	opts := strings.Join(toStringSlice(t, arg["optionsSets"]), ",")
 	for _, forbidden := range []string{
@@ -219,24 +218,24 @@ func TestChatPayloadAndWSURLStripImageGenWhenDisabled(t *testing.T) {
 		"enable_designer_image_gen_4o",
 	} {
 		if strings.Contains(opts, forbidden) {
-			t.Fatalf("DisableImageGen leaked optionSet %q", forbidden)
+			t.Fatalf("payload leaked image-gen optionSet %q", forbidden)
 		}
 	}
 	if !strings.Contains(opts, "cwcfluxgptv") {
-		t.Fatalf("DisableImageGen unexpectedly stripped vision input flag: %s", opts)
+		t.Fatalf("payload unexpectedly stripped vision input flag: %s", opts)
 	}
 	allowed := strings.Join(toStringSlice(t, arg["allowedMessageTypes"]), ",")
 	if strings.Contains(allowed, "GenerateGraphicArt") {
-		t.Fatalf("DisableImageGen leaked GenerateGraphicArt in allowedMessageTypes: %s", allowed)
+		t.Fatalf("payload leaked GenerateGraphicArt in allowedMessageTypes: %s", allowed)
 	}
 
-	wsURL, err := BuildWSURLWithFlags(Account{AccessToken: "tok", OID: "oid", TID: "tid"}, "sid", "cid", "rid", "Starter", "OfficeWebIncludedCopilot", false, true)
+	wsURL, err := BuildWSURL(Account{AccessToken: "tok", OID: "oid", TID: "tid"}, "sid", "cid", "rid", "Starter", "OfficeWebIncludedCopilot")
 	if err != nil {
-		t.Fatalf("BuildWSURLWithFlags error: %v", err)
+		t.Fatalf("BuildWSURL error: %v", err)
 	}
-	for _, forbidden := range []string{"cdximagen", "bizchatfluxv3", "enableGenerateGraphicArtOptionsSet"} {
+	for _, forbidden := range []string{"cdximagen", "bizchatfluxv3", "enableGenerateGraphicArtOptionsSet", "enableCodeCanvas"} {
 		if strings.Contains(wsURL, forbidden) {
-			t.Fatalf("BuildWSURLWithFlags leaked %q in %s", forbidden, wsURL)
+			t.Fatalf("BuildWSURL leaked %q in %s", forbidden, wsURL)
 		}
 	}
 }

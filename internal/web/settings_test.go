@@ -25,7 +25,6 @@ func TestSettingsPersistAndValidate(t *testing.T) {
 	v.MaxToolCallsPerTurn = 1
 	v.MaxToolRounds = 32
 	v.ChatTimeoutSeconds = 60
-	v.ImageTimeoutSeconds = 90
 	if err := s.save(v); err != nil {
 		t.Fatal(err)
 	}
@@ -56,6 +55,16 @@ func TestModelMappingsValidate(t *testing.T) {
 	v.ModelMappings = []modelMapping{{PublicModel: "custom-codex-route", UpstreamTone: "Gpt_5_6_Reasoning", DisplayName: "Custom Codex Route", DefaultReasoningLevel: "medium"}}
 	if err := validateSettings(v); err != nil {
 		t.Fatalf("rejected custom public model: %v", err)
+	}
+	tones := knownUpstreamTones()
+	if len(tones) != 1 || tones[0] != "Gpt_5_6_Reasoning" {
+		t.Fatalf("unexpected upstream tones: %#v", tones)
+	}
+	for _, retired := range []string{"Magic", "Chat", "Reasoning", "Gpt_5_6_Chat", "Grok_Auto", "Muse_Spark", "Critique", "Claude_Sonnet", "Claude_Sonnet_Reasoning"} {
+		v.ModelMappings[0].UpstreamTone = retired
+		if err := validateSettings(v); err == nil {
+			t.Fatalf("accepted retired upstream tone %q", retired)
+		}
 	}
 }
 

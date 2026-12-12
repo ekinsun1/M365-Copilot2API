@@ -38,7 +38,6 @@ type runtimeSettings struct {
 	MaxOutputTokens                   int            `json:"maxOutputTokens"`
 	ChatTimeoutSeconds                int            `json:"chatTimeoutSeconds"`
 	FirstTokenTimeoutSeconds          int            `json:"firstTokenTimeoutSeconds"`
-	ImageTimeoutSeconds               int            `json:"imageTimeoutSeconds"`
 	LogLevel                          string         `json:"logLevel"`
 	DebugLogPath                      string         `json:"debugLogPath"`
 	ListenAddress                     string         `json:"listenAddress"`
@@ -60,13 +59,7 @@ type runtimeSettings struct {
 	MaxConversationMessages           int            `json:"maxConversationMessages"`
 	LicenseType                       string         `json:"licenseType"`
 	AccountConcurrencyLimit           int            `json:"accountConcurrencyLimit"`
-	EnableMemoryV2                    bool           `json:"enableMemoryV2"`
-	EnableDeepWork                    bool           `json:"enableDeepWork"`
-	EnableComputerUse                 bool           `json:"enableComputerUse"`
-	EnableRealtimeVoice               bool           `json:"enableRealtimeVoice"`
 	EnableSystemPromptOverride        bool           `json:"enableSystemPromptOverride"`
-	EnableDesignerImageGen4o          bool           `json:"enableDesignerImageGen4o"`
-	EnableCodeCanvas                  bool           `json:"enableCodeCanvas"`
 	EnableSydneyReconnect             bool           `json:"enableSydneyReconnect"`
 	DisableCodeInterpreter            bool           `json:"disableCodeInterpreter"`
 	AutoStart                         bool           `json:"autoStart"`
@@ -89,7 +82,7 @@ func defaultRuntimeSettings() runtimeSettings {
 	return runtimeSettings{
 		MaxToolCallsPerTurn: envInt("M365_MAX_TOOL_CALLS_PER_TURN", 32), MaxToolRounds: envInt("M365_MAX_TOOL_ROUNDS", 512),
 		ContextWindow: envInt("M365_CONTEXT_WINDOW", 128000), MaxOutputTokens: envInt("M365_MAX_OUTPUT_TOKENS", 16384),
-		ChatTimeoutSeconds: envInt("M365_CHAT_TIMEOUT_SECONDS", 120), FirstTokenTimeoutSeconds: envInt("M365_FIRST_TOKEN_TIMEOUT_SECONDS", 40), ImageTimeoutSeconds: envInt("M365_IMAGE_TIMEOUT_SECONDS", 150), LogLevel: firstNonEmptySetting(os.Getenv("M365_LOG_LEVEL"), "info"),
+		ChatTimeoutSeconds: envInt("M365_CHAT_TIMEOUT_SECONDS", 120), FirstTokenTimeoutSeconds: envInt("M365_FIRST_TOKEN_TIMEOUT_SECONDS", 40), LogLevel: firstNonEmptySetting(os.Getenv("M365_LOG_LEVEL"), "info"),
 		DebugLogPath: os.Getenv("M365_DEBUG_LOG"), ListenAddress: os.Getenv("M365_LISTEN"), ConfigPath: os.Getenv("M365_CONFIG"),
 		TokenCachePath: os.Getenv("M365_TOKEN_CACHE"), SessionCachePath: os.Getenv("M365_SESSION_CACHE"), OutboundProxy: os.Getenv(outbound.EnvProxy), ClientID: os.Getenv("M365_CLIENT_ID"),
 		Authority: os.Getenv("M365_AUTHORITY"), RedirectURI: os.Getenv("M365_REDIRECT_URI"), Scope: os.Getenv("M365_SCOPE"),
@@ -102,13 +95,7 @@ func defaultRuntimeSettings() runtimeSettings {
 		MaxConversationMessages:           envInt("M365_MAX_CONVERSATION_MESSAGES", 600),
 		LicenseType:                       firstNonEmptySetting(os.Getenv("M365_LICENSE_TYPE"), "Starter"),
 		AccountConcurrencyLimit:           envInt("M365_ACCOUNT_CONCURRENCY_LIMIT", 8),
-		EnableMemoryV2:                    os.Getenv("M365_ENABLE_MEMORY_V2") == "true",
-		EnableDeepWork:                    os.Getenv("M365_ENABLE_DEEP_WORK") == "true",
-		EnableComputerUse:                 os.Getenv("M365_ENABLE_COMPUTER_USE") == "true",
-		EnableRealtimeVoice:               os.Getenv("M365_ENABLE_REALTIME_VOICE") == "true",
 		EnableSystemPromptOverride:        os.Getenv("M365_ENABLE_SYSTEM_PROMPT_OVERRIDE") == "true",
-		EnableDesignerImageGen4o:          os.Getenv("M365_ENABLE_DESIGNER_IMAGE_GEN_4O") == "true",
-		EnableCodeCanvas:                  os.Getenv("M365_ENABLE_CODE_CANVAS") == "true",
 		EnableSydneyReconnect:             os.Getenv("M365_ENABLE_SYDNEY_RECONNECT") == "true",
 		DisableCodeInterpreter:            os.Getenv("M365_DISABLE_CODE_INTERPRETER") == "true",
 	}
@@ -162,9 +149,6 @@ func validateSettings(v runtimeSettings) error {
 	}
 	if v.FirstTokenTimeoutSeconds < 15 || v.FirstTokenTimeoutSeconds > 600 {
 		return fmt.Errorf("首字超时必须为 15-600 秒")
-	}
-	if v.ImageTimeoutSeconds < 5 || v.ImageTimeoutSeconds > 3600 {
-		return fmt.Errorf("图片超时必须为 5-3600 秒")
 	}
 	if v.LogLevel != "silent" && v.LogLevel != "error" && v.LogLevel != "warn" && v.LogLevel != "info" && v.LogLevel != "debug" {
 		return fmt.Errorf("日志等级必须为 silent、error、warn、info 或 debug")

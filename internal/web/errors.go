@@ -94,9 +94,6 @@ func upstreamStatus(err error) int {
 	if errors.Is(err, chathub.ErrOffensiveContent) {
 		return http.StatusServiceUnavailable
 	}
-	if errors.Is(err, chathub.ErrImageLimit) {
-		return http.StatusTooManyRequests
-	}
 	// Local/transport failures reported as network_error must not be presented
 	// as upstream rate limiting (issue #79).
 	var netErr *UpstreamHTTPError
@@ -180,10 +177,6 @@ func writeUpstreamErrorWithAccount(w http.ResponseWriter, err error, accountID s
 		if w.Header().Get("X-M365-Retry-After") == "" {
 			w.Header().Set("X-M365-Retry-After", w.Header().Get("Retry-After"))
 		}
-		if errors.Is(err, chathub.ErrImageLimit) {
-			writeOpenAIError(w, status, "image_limit_error", "image generation daily limit reached; try again tomorrow")
-			return
-		}
 		writeOpenAIError(w, status, "rate_limit_error", "upstream is rate limiting; try again shortly")
 		return
 	}
@@ -262,10 +255,6 @@ func writeUpstreamError(w http.ResponseWriter, err error) {
 		}
 		if w.Header().Get("X-M365-Retry-After") == "" {
 			w.Header().Set("X-M365-Retry-After", w.Header().Get("Retry-After"))
-		}
-		if errors.Is(err, chathub.ErrImageLimit) {
-			writeOpenAIError(w, status, "image_limit_error", "image generation daily limit reached; try again tomorrow")
-			return
 		}
 		writeOpenAIError(w, status, "rate_limit_error", "upstream is rate limiting; try again shortly")
 		return

@@ -55,13 +55,7 @@ func (s *Server) getDailyLimitCooldown() time.Duration {
 func (s *Server) featureFlags() chathub.FeatureFlags {
 	cfg := s.settings.get()
 	return chathub.FeatureFlags{
-		MemoryV2:             cfg.EnableMemoryV2,
-		DeepWork:             cfg.EnableDeepWork,
-		ComputerUse:          cfg.EnableComputerUse,
-		RealtimeVoice:        cfg.EnableRealtimeVoice,
 		SystemPromptOverride: cfg.EnableSystemPromptOverride,
-		DesignerImageGen4o:   cfg.EnableDesignerImageGen4o,
-		CodeCanvas:           cfg.EnableCodeCanvas,
 		SydneyReconnect:      cfg.EnableSydneyReconnect,
 	}
 }
@@ -124,13 +118,12 @@ func (s *Server) confirmRateLimitNotice(ctx context.Context, acc auth.AccountTok
 		OID:         acc.OID,
 		TID:         acc.TID,
 	}, chathub.Request{
-		Text:            rateLimitProbePrompt,
-		Tone:            "magic",
-		Started:         true,
-		DisableImageGen: !imageGenerationEnabled(),
-		LicenseType:     probeSettings.LicenseType,
-		Scenario:        probeSettings.Scenario,
-		FeatureFlags:    s.featureFlags(),
+		Text:         rateLimitProbePrompt,
+		Tone:         "Gpt_5_6_Reasoning",
+		Started:      true,
+		LicenseType:  probeSettings.LicenseType,
+		Scenario:     probeSettings.Scenario,
+		FeatureFlags: s.featureFlags(),
 	})
 	if probeErr == nil {
 		return false, nil
@@ -167,7 +160,6 @@ type Server struct {
 	responseMu           sync.Mutex
 	responseMessages     map[string]map[string]*RespNode
 	usage                *usageLog
-	generatedImages      map[string]generatedImage
 	convCache            *conversationCache
 	lastHealthyAccount   string
 	contextAffinity      *contextAffinity
@@ -274,7 +266,6 @@ func New() (*Server, error) {
 		settings:             settingsStore,
 		responseMessages:     map[string]map[string]*RespNode{},
 		usage:                openUsageLog(),
-		generatedImages:      map[string]generatedImage{},
 		convCache:            newConversationCache(),
 		contextAffinity:      newContextAffinity(),
 	}, nil
@@ -316,7 +307,7 @@ func (s *Server) PreheatPool() {
 				reqID := uuid.NewString()
 				sid := uuid.NewString()
 				cid := uuid.NewString()
-				wsURL, err := chathub.BuildWSURLWithFlags(chathub.Account{AccessToken: a.AccessToken, OID: a.OID, TID: a.TID}, sid, cid, reqID, cfg.LicenseType, cfg.Scenario, false, !imageGenerationEnabled())
+				wsURL, err := chathub.BuildWSURL(chathub.Account{AccessToken: a.AccessToken, OID: a.OID, TID: a.TID}, sid, cid, reqID, cfg.LicenseType, cfg.Scenario)
 				if err != nil {
 					return
 				}
@@ -413,7 +404,7 @@ func (s *Server) keepPoolWarm() {
 			go func(a auth.AccountToken, cl *chathub.Client) {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
-				wsURL, err := chathub.BuildWSURLWithFlags(chathub.Account{AccessToken: a.AccessToken, OID: a.OID, TID: a.TID}, uuid.NewString(), uuid.NewString(), uuid.NewString(), cfg.LicenseType, cfg.Scenario, false, !imageGenerationEnabled())
+				wsURL, err := chathub.BuildWSURL(chathub.Account{AccessToken: a.AccessToken, OID: a.OID, TID: a.TID}, uuid.NewString(), uuid.NewString(), uuid.NewString(), cfg.LicenseType, cfg.Scenario)
 				if err != nil {
 					return
 				}
@@ -573,11 +564,10 @@ func (s *Server) Routes() http.Handler {
 	m.HandleFunc("/v1/mcp/message", mcp.HandleMessage)
 	m.HandleFunc("/v1/mcp/tools", mcp.HandleToolsList)
 	m.HandleFunc("/v1/messages", s.anthropicMessages)
-	m.HandleFunc("/v1/images/generations", s.imageGenerations)
-	m.HandleFunc("/v1/images/edits", s.imageEdits)
-	m.HandleFunc("/v1/images/tasks", s.createImageTask)
-	m.HandleFunc("/v1/images/tasks/", s.getImageTask)
-	m.HandleFunc("/v1/images/files/", s.generatedImageFile)
+	m.HandleFunc("/v1/images/generations", s.unsupportedImageEndpoint)
+	m.HandleFunc("/v1/images/edits", s.unsupportedImageEndpoint)
+	m.HandleFunc("/v1/images/tasks", s.unsupportedImageEndpoint)
+	m.HandleFunc("/v1/images/tasks/", s.unsupportedImageEndpoint)
 	m.HandleFunc("/v1/memory/flags", s.handleMemoryFlags)
 	m.HandleFunc("/v1/memory/instructions", s.handleMemoryInstructions)
 	m.HandleFunc("/v1/memory/instructions/", s.handleMemoryInstructionsID)
@@ -590,10 +580,6 @@ func (s *Server) Routes() http.Handler {
 
 func (s *Server) adminMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/v1/images/files/") {
-			next.ServeHTTP(w, r)
-			return
-		}
 		// The SPA shell and its hashed assets are public: authentication is
 		// enforced by the app itself against the admin session APIs.
 		if strings.HasPrefix(r.URL.Path, "/webapp/") {
@@ -874,7 +860,6 @@ func (s *Server) accounts(w http.ResponseWriter, r *http.Request) {
 		CallCount        uint64     `json:"callCount"`
 		RateLimited      bool       `json:"rateLimited"`
 		DailyLimited     bool       `json:"dailyLimited"`
-		ImageLimited     bool       `json:"imageLimited"`
 		AuthFailed       bool       `json:"authFailed"`
 		AuthFailReason   string     `json:"authFailReason,omitempty"`
 		CooldownUntil    *time.Time `json:"cooldownUntil,omitempty"`
@@ -895,7 +880,6 @@ func (s *Server) accounts(w http.ResponseWriter, r *http.Request) {
 		var dailyLimited bool
 		var throttling any
 		var authFailReason string
-		var imageLimited bool
 		if s.accountPool != nil {
 			if until, ok := s.accountPool.CooldownUntil(a.ID); ok {
 				status = "cooldown"
@@ -906,14 +890,12 @@ func (s *Server) accounts(w http.ResponseWriter, r *http.Request) {
 			dailyLimited = s.accountPool.DailyLimited(a.ID)
 			throttling = s.accountPool.GetThrottling(a.ID)
 			authFailReason = s.accountPool.AuthFailReason(a.ID)
-			imageLimited = s.accountPool.ImageLimited(a.ID)
 		}
 		concurrency := s.accountConcurrency.Inflight(a.ID)
 		out = append(out, view{
 			ID: a.ID, Email: a.Email, DisplayName: a.DisplayName,
 			Status: status, ScheduleEnabled: !a.ScheduleDisabled, WebSearchEnabled: !a.WebSearchDisabled, SystemPrompt: a.SystemPrompt,
 			CallCount: callCount, RateLimited: rateLimited, DailyLimited: dailyLimited,
-			ImageLimited:   imageLimited,
 			AuthFailed:     s.accountPool != nil && !s.accountPool.Available(a.ID) && authFailReason != "",
 			AuthFailReason: authFailReason,
 			CooldownUntil:  cooldownUntil, Throttling: throttling, Concurrency: concurrency,
@@ -1713,7 +1695,6 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 		ConversationID:        body.ConversationID,
 		SessionID:             body.SessionID,
 		Attachments:           body.Attachments,
-		DisableImageGen:       !imageGenerationEnabled(),
 		LicenseType:           chatSettings.LicenseType,
 		Scenario:              chatSettings.Scenario,
 		ConversationSignature: body.ConversationSignature,
@@ -1742,7 +1723,6 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 					Text:                  applyDisabledImageGenRule(text),
 					Tone:                  body.Tone,
 					Attachments:           body.Attachments,
-					DisableImageGen:       !imageGenerationEnabled(),
 					LicenseType:           chatSettings.LicenseType,
 					Scenario:              chatSettings.Scenario,
 					ConversationSignature: body.ConversationSignature,
@@ -1765,9 +1745,6 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
-				if errors.Is(err2, chathub.ErrImageLimit) && s.accountPool != nil {
-					s.accountPool.MarkImageLimited(next.ID)
-				}
 				err = err2
 				acc = next
 				break
@@ -1784,9 +1761,6 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
-				if errors.Is(err, chathub.ErrImageLimit) && s.accountPool != nil {
-					s.accountPool.MarkImageLimited(acc.ID)
-				}
 				writeUpstreamError(w, err)
 				return
 			}
@@ -1801,7 +1775,6 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 					ConversationID:        body.ConversationID,
 					SessionID:             body.SessionID,
 					Attachments:           body.Attachments,
-					DisableImageGen:       !imageGenerationEnabled(),
 					LicenseType:           chatSettings.LicenseType,
 					Scenario:              chatSettings.Scenario,
 					ConversationSignature: body.ConversationSignature,
@@ -1811,34 +1784,22 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 				})
 				if err2 == nil {
 					s.accountPool.MarkFailure(acc.ID, originalErr, s.getRateLimitCooldown())
-					if errors.Is(originalErr, chathub.ErrImageLimit) && s.accountPool != nil {
-						s.accountPool.MarkImageLimited(acc.ID)
-					}
 					s.accountPool.MarkSuccess(next.ID)
 					acc = next
 					res = res2
 					err = nil
 				} else {
 					s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
-					if errors.Is(err2, chathub.ErrImageLimit) && s.accountPool != nil {
-						s.accountPool.MarkImageLimited(next.ID)
-					}
 					err = err2
 				}
 			}
 			if err != nil {
 				s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
-				if errors.Is(err, chathub.ErrImageLimit) && s.accountPool != nil {
-					s.accountPool.MarkImageLimited(acc.ID)
-				}
 				writeUpstreamError(w, err)
 				return
 			}
 		} else {
 			s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
-			if errors.Is(err, chathub.ErrImageLimit) && s.accountPool != nil {
-				s.accountPool.MarkImageLimited(acc.ID)
-			}
 			if !errors.Is(err, chathub.ErrDailyChatLimit) && isThrottledForFailover(err) {
 				s.writeFailoverExhausted(w, []string{acc.ID})
 				return
@@ -1876,7 +1837,6 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 		"suggestedResponses":        res.SuggestedResponses,
 		"result":                    res.RawResult,
 		"events":                    res.Events,
-		"images":                    res.Images,
 		"account":                   map[string]any{"id": acc.ID, "email": acc.Email},
 		"offense":                   res.Offense,
 		"scores":                    res.Scores,
@@ -2179,7 +2139,6 @@ func buildRouterRequest(text, tone string, body oaiReq, cfg runtimeSettings, loc
 		Scenario:               cfg.Scenario,
 		DisableWebSearch:       true,
 		DisableCodeInterpreter: true,
-		DisableImageGen:        !imageGenerationEnabled(),
 		DisableMemory:          true,
 		Locale:                 locale.Locale,
 		Market:                 locale.Market,
@@ -2286,7 +2245,6 @@ func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedg
 		SessionID:              body.SessionID,
 		Attachments:            body.Attachments,
 		DisableCodeInterpreter: cfg.DisableCodeInterpreter || len(body.Tools) > 0,
-		DisableImageGen:        !imageGenerationEnabled(),
 		LicenseType:            cfg.LicenseType,
 		Scenario:               cfg.Scenario,
 		FeatureFlags:           flags,
@@ -2366,7 +2324,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	if body.Reasoning != nil && strings.TrimSpace(body.Reasoning.Effort) != "" {
 		effort = body.Reasoning.Effort
 	}
-	if msg, rejected := imageModelRejectionMessage(body.Model, "chat completions"); rejected {
+	if msg, rejected := imageModelRejectionMessage(body.Model); rejected {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", msg)
 		return
 	}
@@ -2949,9 +2907,6 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					continue
 				}
 				s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
-				if errors.Is(err2, chathub.ErrImageLimit) && s.accountPool != nil {
-					s.accountPool.MarkImageLimited(next.ID)
-				}
 				err = err2
 				acc = next
 				account = chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}
@@ -2985,22 +2940,13 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				res2, err2 := s.chatWithAccountEvents(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq, onEvent)
 				if err2 == nil {
 					s.accountPool.MarkFailure(acc.ID, originalErr, s.getRateLimitCooldown())
-					if errors.Is(originalErr, chathub.ErrImageLimit) && s.accountPool != nil {
-						s.accountPool.MarkImageLimited(acc.ID)
-					}
 					s.accountPool.MarkSuccess(next.ID)
 					res = res2
 					acc = next
 					err = nil
 				} else {
 					s.accountPool.MarkFailure(acc.ID, originalErr, s.getRateLimitCooldown())
-					if errors.Is(originalErr, chathub.ErrImageLimit) && s.accountPool != nil {
-						s.accountPool.MarkImageLimited(acc.ID)
-					}
 					s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
-					if errors.Is(err2, chathub.ErrImageLimit) && s.accountPool != nil {
-						s.accountPool.MarkImageLimited(next.ID)
-					}
 					err = err2
 				}
 			}
@@ -3046,9 +2992,6 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		if err != nil {
 			log.Printf("[req-trace] id=%s stage=stream_error err=%v", requestID, err)
 			s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
-			if errors.Is(err, chathub.ErrImageLimit) && s.accountPool != nil {
-				s.accountPool.MarkImageLimited(acc.ID)
-			}
 			if convReused {
 				s.invalidateConvCache(acc.ID, convCacheModel)
 			}
@@ -3081,11 +3024,6 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			_ = sw.raw("data: " + mustJSON(map[string]any{"error": map[string]any{"message": "M365 content policy blocked this request; try again or switch account", "code": "upstream_content_blocked"}}) + "\n\n")
 			_ = sw.raw("data: [DONE]\n\n")
 			return
-		}
-		if isImageLimitNotice(res.Text) {
-			if s.accountPool != nil {
-				s.accountPool.MarkImageLimited(acc.ID)
-			}
 		}
 		if text.Len() == 0 && strings.TrimSpace(res.Text) != "" {
 			text.WriteString(res.Text)
@@ -3267,9 +3205,6 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					continue
 				}
 				s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
-				if errors.Is(err2, chathub.ErrImageLimit) && s.accountPool != nil {
-					s.accountPool.MarkImageLimited(next.ID)
-				}
 				err = err2
 				acc = next
 				break
@@ -3294,22 +3229,13 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				defer cancel2()
 				if res2, err2 := s.chatWithAccountReasoning(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq, onDelta, onReasoning); err2 == nil {
 					s.accountPool.MarkFailure(acc.ID, originalErr, s.getRateLimitCooldown())
-					if errors.Is(originalErr, chathub.ErrImageLimit) && s.accountPool != nil {
-						s.accountPool.MarkImageLimited(acc.ID)
-					}
 					s.accountPool.MarkSuccess(next.ID)
 					res = res2
 					acc = next
 					err = nil
 				} else {
 					s.accountPool.MarkFailure(acc.ID, originalErr, s.getRateLimitCooldown())
-					if errors.Is(originalErr, chathub.ErrImageLimit) && s.accountPool != nil {
-						s.accountPool.MarkImageLimited(acc.ID)
-					}
 					s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
-					if errors.Is(err2, chathub.ErrImageLimit) && s.accountPool != nil {
-						s.accountPool.MarkImageLimited(next.ID)
-					}
 					err = err2
 				}
 			}
@@ -3346,17 +3272,9 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				_ = sseRaw(r.Context(), w, flusher, "data: [DONE]\n\n")
 				return
 			}
-			if isImageLimitNotice(res.Text) {
-				if s.accountPool != nil {
-					s.accountPool.MarkImageLimited(acc.ID)
-				}
-			}
 		} else {
 			log.Printf("[req-trace] id=%s stage=stream_error err=%v", requestID, err)
 			s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
-			if errors.Is(err, chathub.ErrImageLimit) && s.accountPool != nil {
-				s.accountPool.MarkImageLimited(acc.ID)
-			}
 			if convReused {
 				s.invalidateConvCache(acc.ID, convCacheModel)
 			}
@@ -3398,15 +3316,6 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		}
 	} else {
 		res, err = s.chatWithAccount(ctx, acc.ID, account, answerReq)
-		if IsEmptyCompletion(err) && !strings.EqualFold(tone, "magic") {
-			log.Printf("[tone-fallback] tone=%q returned empty, retrying with Magic", tone)
-			magicReq := answerReq
-			magicReq.Tone = "Magic"
-			if res2, err2 := s.chatWithAccount(ctx, acc.ID, account, magicReq); err2 == nil && res2.Text != "" {
-				res = res2
-				err = nil
-			}
-		}
 		if err != nil && !explicitAccount && !explicitConversation && isThrottledForFailover(err) {
 			tried := map[string]bool{acc.ID: true}
 			attempted := []string{acc.ID}
@@ -3446,9 +3355,6 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					continue
 				}
 				s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
-				if errors.Is(err2, chathub.ErrImageLimit) && s.accountPool != nil {
-					s.accountPool.MarkImageLimited(next.ID)
-				}
 				err = err2
 				acc = next
 				account = chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}
@@ -3474,22 +3380,13 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				res2, err2 := s.chatWithAccount(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq)
 				if err2 == nil {
 					s.accountPool.MarkFailure(acc.ID, originalErr, s.getRateLimitCooldown())
-					if errors.Is(originalErr, chathub.ErrImageLimit) && s.accountPool != nil {
-						s.accountPool.MarkImageLimited(acc.ID)
-					}
 					s.accountPool.MarkSuccess(next.ID)
 					res = res2
 					acc = next
 					err = nil
 				} else {
 					s.accountPool.MarkFailure(acc.ID, originalErr, s.getRateLimitCooldown())
-					if errors.Is(originalErr, chathub.ErrImageLimit) && s.accountPool != nil {
-						s.accountPool.MarkImageLimited(acc.ID)
-					}
 					s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
-					if errors.Is(err2, chathub.ErrImageLimit) && s.accountPool != nil {
-						s.accountPool.MarkImageLimited(next.ID)
-					}
 					err = err2
 				}
 			}
@@ -3497,9 +3394,6 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 	}
 	if err != nil {
 		s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
-		if errors.Is(err, chathub.ErrImageLimit) && s.accountPool != nil {
-			s.accountPool.MarkImageLimited(acc.ID)
-		}
 		if convReused {
 			s.invalidateConvCache(acc.ID, convCacheModel)
 			log.Printf("[conv-cache] invalidated account=%s model=%s after error: %v", acc.ID, convCacheModel, err)
@@ -3551,7 +3445,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 	if len(toolMaps) > 0 && isToolRefusal(res.Text) {
 		log.Printf("[tool-eject] model refused tools, retrying with correction")
 		correction := "Your previous response incorrectly denied that caller tools are available. They are real, active, and callable on the caller's Windows machine. Call the appropriate tool now. Do not explain tool availability.\n\nUser request:\n" + prompt
-		res2, err2 := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: applyDisabledImageGenRule(correction), Tone: tone, Attachments: body.Attachments, DisableImageGen: !imageGenerationEnabled(), LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario})
+		res2, err2 := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: applyDisabledImageGenRule(correction), Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario})
 		if err2 == nil && !isToolRefusal(res2.Text) {
 			res = res2
 		}
@@ -3559,7 +3453,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 	if len(toolMaps) > 0 && isSandboxHallucination(res.Text) {
 		log.Printf("[sandbox-eject] model used code interpreter/sandbox, retrying with explicit tool instruction")
 		correction := "CRITICAL: You must NOT use any built-in code interpreter, Python sandbox, or cloud execution environment. The caller has provided a bash tool that runs Windows PowerShell 5.1 on their local machine — use it to execute any commands or code. Do NOT say you cannot run code. Do NOT say you only have a Linux container. Do NOT say you have no Windows execution channel. You DO have a bash tool that runs on Windows. Call the bash tool NOW with the appropriate PowerShell command.\n\nUser request:\n" + prompt
-		res2, err2 := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: applyDisabledImageGenRule(correction), Tone: tone, Attachments: body.Attachments, DisableImageGen: !imageGenerationEnabled(), LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario})
+		res2, err2 := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: applyDisabledImageGenRule(correction), Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario})
 		if err2 == nil && !isSandboxHallucination(res2.Text) {
 			res = res2
 		}
@@ -3597,11 +3491,11 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 	// legitimate "no tool" decision and never triggers a second model call.
 	if (invalidDetectedTool || (planningMode == "native" && fmt.Sprint(body.ToolChoice) == "required")) && len(toolMaps) > 0 && fmt.Sprint(body.ToolChoice) != "none" {
 		routePrompt := modelToolRouterPrompt(prompt+"\n"+ledger.RouterContext(), toolMaps, body.ToolChoice)
-		routeRes, routeErr := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: routePrompt, Tone: tone, Attachments: body.Attachments, DisableImageGen: !imageGenerationEnabled(), LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario})
+		routeRes, routeErr := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: routePrompt, Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario})
 		if routeErr == nil {
 			calls, parsed := parseModelToolDecision(routeRes.Text, toolMaps, body.ToolChoice)
 			if !parsed {
-				repairRes, repairErr := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: `Repair this tool routing output into JSON only with shape {"calls":[{"name":"function_name","arguments":{}}]}. Use {"calls":[]} if no tool is needed. OUTPUT:\n` + compactToolResult(routeRes.Text, 6000), Tone: tone, Attachments: body.Attachments, DisableImageGen: !imageGenerationEnabled(), LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario})
+				repairRes, repairErr := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: `Repair this tool routing output into JSON only with shape {"calls":[{"name":"function_name","arguments":{}}]}. Use {"calls":[]} if no tool is needed. OUTPUT:\n` + compactToolResult(routeRes.Text, 6000), Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario})
 				if repairErr == nil {
 					calls, parsed = parseModelToolDecision(repairRes.Text, toolMaps, body.ToolChoice)
 				}
@@ -3622,11 +3516,6 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		log.Printf("[content-policy] M365 blocked the request, returning 503")
 		writeOpenAIError(w, http.StatusServiceUnavailable, "upstream_content_blocked", "M365 content policy blocked this request; try again or switch account")
 		return
-	}
-	if isImageLimitNotice(res.Text) {
-		if s.accountPool != nil {
-			s.accountPool.MarkImageLimited(acc.ID)
-		}
 	}
 	if len(toolMaps) > 0 && !completionEvidenceAllows(res.Text, ledger) {
 		res.Text = "I cannot confirm completion because no matching tool results were returned. No external action has been verified."
@@ -3696,14 +3585,6 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		res.Text = normalizeJSONText(res.Text)
 	}
 	content := any(res.Text)
-	if len(res.Images) > 0 {
-		parts := []any{map[string]any{"type": "text", "text": res.Text}}
-		for _, u := range res.Images {
-			du, _ := downloadImageAsDataURIWithToken(u, acc.AccessToken)
-			parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]any{"url": du}})
-		}
-		content = parts
-	}
 	assistant := map[string]any{
 		"role":    "assistant",
 		"content": content,

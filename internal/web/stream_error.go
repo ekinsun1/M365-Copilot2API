@@ -24,8 +24,6 @@ func streamErrorCode(err error) string {
 		return "rate_limit_exceeded"
 	case errors.Is(err, chathub.ErrOffensiveContent):
 		return "content_policy_violation"
-	case errors.Is(err, chathub.ErrImageLimit):
-		return "image_limit_exceeded"
 	case errors.Is(err, chathub.ErrEmptyCompletion):
 		return "upstream_empty_completion"
 	case errors.Is(err, chathub.ErrFirstTokenTimeout):

@@ -7,20 +7,13 @@ import { ToggleSwitch, type PushFn } from "../components";
 import { t, LOCALES, type Locale } from "../i18n";
 
 const FLAGS: [string, string][] = [
-  ["enableMemoryV2", "Memory V2"],
-  ["enableDeepWork", "Deep Work"],
-  ["enableComputerUse", "Computer Use"],
-  ["enableRealtimeVoice", "Realtime Voice"],
   ["enableSystemPromptOverride", "System Prompt Override"],
   ["disableCodeInterpreter", "Disable Code Interpreter"],
-  ["enableDesignerImageGen4o", "Designer Image 4o"],
-  ["enableCodeCanvas", "Code Canvas"],
   ["enableSydneyReconnect", "Sydney Reconnect"],
 ];
 
 const NUM_FIELDS: { key: string; id: string; label: string }[] = [
   { key: "chatTimeoutSeconds", id: "fChatTimeout", label: "Chat timeout (5-3600s)" },
-  { key: "imageTimeoutSeconds", id: "fImageTimeout", label: "Image timeout (5-3600s)" },
   { key: "contextWindow", id: "fContextWindow", label: "Context window" },
   { key: "maxOutputTokens", id: "fMaxOutput", label: "Max output tokens" },
   { key: "maxToolCallsPerTurn", id: "fMaxToolCalls", label: "Max tool calls/turn (1-64)" },
@@ -78,7 +71,7 @@ export function SettingsPage({
       setAutoStart(!!d.autoStart);
       setNewModel((prev) => ({
         ...prev,
-        upstreamTone: prev.upstreamTone || nextTones[0] || "Magic",
+        upstreamTone: prev.upstreamTone || nextTones[0] || "Gpt_5_6_Reasoning",
       }));
     } catch (e: any) {
       push(String(e?.message ?? e), "error");
@@ -144,7 +137,7 @@ export function SettingsPage({
       push(t("Mapping already exists"), "error");
       return;
     }
-    const tone = newModel.upstreamTone || tones[0] || "Magic";
+    const tone = newModel.upstreamTone || tones[0] || "Gpt_5_6_Reasoning";
     setMappings([
       ...mappings,
       {
@@ -208,7 +201,7 @@ export function SettingsPage({
           <span className="card-title">{t("Requests & models")}</span>
         </div>
         <div className="card-body form-grid">
-          {NUM_FIELDS.slice(0, 7).map((f) => (
+          {NUM_FIELDS.slice(0, 6).map((f) => (
             <div className="form-group" style={{ margin: 0 }} key={f.id}>
               <label className="form-label" htmlFor={f.id}>{t(f.label)}</label>
               <input
@@ -229,7 +222,7 @@ export function SettingsPage({
           <span className="card-title">{t("Accounts & limits")}</span>
         </div>
         <div className="card-body form-grid">
-          {NUM_FIELDS.slice(7).map((f) => (
+          {NUM_FIELDS.slice(6).map((f) => (
             <div className="form-group" style={{ margin: 0 }} key={f.id}>
               <label className="form-label" htmlFor={f.id}>{t(f.label)}</label>
               <input
