@@ -109,3 +109,73 @@ func TestChatPayloadDeduplicatesUploadedAnnotations(t *testing.T) {
 		t.Fatalf("unexpected attachment error notice on successful upload: %q", txt)
 	}
 }
+
+func TestChatPayloadWithholdsEarlierTurnImagesWhenCurrentTurnImageBlocked(t *testing.T) {
+	earlierRaw := base64.StdEncoding.EncodeToString([]byte("earlier-ok-img"))
+	currentRaw := base64.StdEncoding.EncodeToString([]byte("blocked-current-img"))
+	atts := []Attachment{
+		{
+			Type:            "image",
+			URL:             "data:image/jpeg;base64," + earlierRaw,
+			DocID:           "doc-earlier",
+			FileType:        "jpg",
+			FromCurrentTurn: false,
+		},
+		{
+			Type:            "image",
+			URL:             "data:image/jpeg;base64," + currentRaw,
+			UploadStatus:    http.StatusExpectationFailed,
+			UploadError:     "HTTP 417 ImageSanitizationError",
+			FromCurrentTurn: true,
+		},
+	}
+
+	arg := extractChatArg(t, chatPayload(Request{
+		Text:        "解读这张图片",
+		Attachments: atts,
+	}, "req-mixed", true))
+	msg, _ := arg["message"].(map[string]any)
+	if rawAtts, ok := msg["attachments"].([]any); !ok || len(rawAtts) != 0 {
+		t.Fatalf("expected earlier images withheld when current turn blocked, got %#v", msg["attachments"])
+	}
+	if _, hasAnn := msg["messageAnnotations"]; hasAnn {
+		t.Fatalf("expected no messageAnnotations when current turn blocked, got %#v", msg["messageAnnotations"])
+	}
+	if _, hasImg := msg["imageBase64"]; hasImg {
+		t.Fatalf("expected no imageBase64 when current turn blocked")
+	}
+	txt, _ := msg["text"].(string)
+	if !strings.Contains(txt, "CURRENT user turn") || !strings.Contains(txt, "DO NOT describe or reuse any earlier image") {
+		t.Fatalf("missing current-turn rejection guidance: %q", txt)
+	}
+}
+
+func TestChatPayloadPrefersCurrentTurnImageForImageBase64(t *testing.T) {
+	earlierRaw := base64.StdEncoding.EncodeToString([]byte("earlier-ok-img"))
+	currentRaw := base64.StdEncoding.EncodeToString([]byte("current-ok-img"))
+	atts := []Attachment{
+		{
+			Type:            "image",
+			URL:             "data:image/jpeg;base64," + earlierRaw,
+			DocID:           "doc-1",
+			FileType:        "jpg",
+			FromCurrentTurn: false,
+		},
+		{
+			Type:            "image",
+			URL:             "data:image/jpeg;base64," + currentRaw,
+			DocID:           "doc-2",
+			FileType:        "jpg",
+			FromCurrentTurn: true,
+		},
+	}
+
+	arg := extractChatArg(t, chatPayload(Request{
+		Text:        "解读新图片",
+		Attachments: atts,
+	}, "req-prefer-current", true))
+	msg, _ := arg["message"].(map[string]any)
+	if got, _ := msg["imageBase64"].(string); got != currentRaw {
+		t.Fatalf("imageBase64=%q want current turn image %q", got, currentRaw)
+	}
+}

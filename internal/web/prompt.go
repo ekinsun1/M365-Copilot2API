@@ -89,7 +89,21 @@ func flattenPromptMessages(messages []oaiMsg, attachments []chathub.Attachment) 
 		b.WriteString("\n")
 	}
 	lastRole := ""
-	for _, m := range rest {
+	latestUserIdx := -1
+	for idx := len(rest) - 1; idx >= 0; idx-- {
+		r := strings.ToLower(strings.TrimSpace(rest[idx].Role))
+		if r == "" {
+			r = "user"
+		}
+		if r == "user" && len(rest[idx].ToolCalls) == 0 {
+			latestUserIdx = idx
+			break
+		}
+	}
+	if latestUserIdx < 0 {
+		latestUserIdx = 0
+	}
+	for idx, m := range rest {
 		role := strings.ToLower(strings.TrimSpace(m.Role))
 		if role == "" {
 			role = "user"
@@ -112,6 +126,10 @@ func flattenPromptMessages(messages []oaiMsg, attachments []chathub.Attachment) 
 			}
 		} else {
 			txt, files = parseContent(m.Content)
+		}
+		inCurrentTurn := idx >= latestUserIdx
+		for j := range files {
+			files[j].FromCurrentTurn = inCurrentTurn
 		}
 		attachments = append(attachments, files...)
 		txt = strings.TrimSpace(txt)

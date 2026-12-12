@@ -130,3 +130,33 @@ func TestFlattenPromptMessagesBudgetedToolImageEndToEnd(t *testing.T) {
 		t.Fatalf("base64 payload leaked into prompt")
 	}
 }
+
+func TestFlattenPromptMessagesMarksCurrentTurnAttachments(t *testing.T) {
+	msgs := []oaiMsg{
+		{
+			Role: "user",
+			Content: []any{
+				map[string]any{"type": "input_text", "text": "first"},
+				map[string]any{"type": "input_image", "image_url": "data:image/jpeg;base64,AAAA"},
+			},
+		},
+		{Role: "assistant", Content: "first answer"},
+		{
+			Role: "user",
+			Content: []any{
+				map[string]any{"type": "input_text", "text": "second"},
+				map[string]any{"type": "input_image", "image_url": "data:image/jpeg;base64,BBBB"},
+			},
+		},
+	}
+	_, atts := flattenPromptMessages(msgs, nil)
+	if len(atts) != 2 {
+		t.Fatalf("expected 2 attachments, got %d", len(atts))
+	}
+	if atts[0].FromCurrentTurn {
+		t.Fatalf("expected earlier turn attachment FromCurrentTurn=false")
+	}
+	if !atts[1].FromCurrentTurn {
+		t.Fatalf("expected current turn attachment FromCurrentTurn=true")
+	}
+}

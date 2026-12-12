@@ -1592,6 +1592,28 @@ func (c *Client) uploadSingleImage(ctx context.Context, acc Account, conversatio
 	return nil
 }
 
+func anyFromCurrentTurn(attachments []Attachment) bool {
+	for _, a := range attachments {
+		if a.FromCurrentTurn {
+			return true
+		}
+	}
+	return false
+}
+
+func currentTurnHasUploadFailure(attachments []Attachment) bool {
+	hasTurnTags := anyFromCurrentTurn(attachments)
+	if !hasTurnTags {
+		return false
+	}
+	for _, a := range attachments {
+		if a.Type == "image" && a.FromCurrentTurn && a.UploadError != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func attachmentUploadNotice(attachments []Attachment) string {
 	type statusCount struct {
 		succeeded   int
@@ -1599,36 +1621,56 @@ func attachmentUploadNotice(attachments []Attachment) string {
 		otherFailed int
 		reasons     []string
 	}
-	seenURL := make(map[string]bool)
-	seenReason := make(map[string]bool)
-	var sc statusCount
-	for _, a := range attachments {
-		if a.Type != "image" {
-			continue
-		}
-		key := a.URL
-		if key != "" {
-			if seenURL[key] {
+	hasTurnTags := anyFromCurrentTurn(attachments)
+	currentFailed := currentTurnHasUploadFailure(attachments)
+
+	collect := func(filterCurrentOnly bool) statusCount {
+		seenURL := make(map[string]bool)
+		seenReason := make(map[string]bool)
+		var sc statusCount
+		for _, a := range attachments {
+			if a.Type != "image" {
 				continue
 			}
-			seenURL[key] = true
-		}
-		if a.UploadError == "" {
-			if a.DocID != "" {
-				sc.succeeded++
+			if filterCurrentOnly && hasTurnTags && !a.FromCurrentTurn {
+				continue
 			}
-			continue
+			key := a.URL
+			if key != "" {
+				if seenURL[key] {
+					continue
+				}
+				seenURL[key] = true
+			}
+			if a.UploadError == "" {
+				if a.DocID != "" {
+					sc.succeeded++
+				}
+				continue
+			}
+			if a.UploadStatus == http.StatusExpectationFailed || strings.Contains(a.UploadError, "ImageSanitizationError") {
+				sc.sanitized++
+			} else {
+				sc.otherFailed++
+			}
+			if !seenReason[a.UploadError] {
+				seenReason[a.UploadError] = true
+				sc.reasons = append(sc.reasons, a.UploadError)
+			}
 		}
-		if a.UploadStatus == http.StatusExpectationFailed || strings.Contains(a.UploadError, "ImageSanitizationError") {
-			sc.sanitized++
-		} else {
-			sc.otherFailed++
-		}
-		if !seenReason[a.UploadError] {
-			seenReason[a.UploadError] = true
-			sc.reasons = append(sc.reasons, a.UploadError)
-		}
+		return sc
 	}
+
+	if currentFailed {
+		sc := collect(true)
+		reasonText := strings.Join(sc.reasons, "; ")
+		if sc.sanitized > 0 {
+			return fmt.Sprintf("[GATEWAY ATTACHMENT NOTICE: The image attachment(s) sent in the CURRENT user turn could not be delivered because Microsoft M365 Copilot UploadFile blocked them with %s (upstream image content safety/sanitization filter). Earlier-turn images were also withheld so they cannot be mistaken for the newly uploaded image.\n- DO NOT describe or reuse any earlier image from the chat history.\n- DO NOT call exec/view_image/file-reading tools to read the file again, and DO NOT fabricate or guess any visual details.\n- Explicitly tell the user in their language that the newly uploaded image in this turn was blocked by Microsoft M365 upstream safety filtering (HTTP 417 ImageSanitizationError) so it cannot be viewed or analyzed; suggest sending a different, cropped, or non-sensitive image.]", reasonText)
+		}
+		return fmt.Sprintf("[GATEWAY ATTACHMENT NOTICE: The image attachment(s) sent in the CURRENT user turn failed to upload to Microsoft M365 Copilot (%s) and could not be delivered. Earlier-turn images were also withheld to avoid confusion. DO NOT describe any earlier image, DO NOT guess visual details or call view_image/file-reading tools, and inform the user that the newly uploaded image failed upstream upload.]", reasonText)
+	}
+
+	sc := collect(false)
 	if sc.sanitized == 0 && sc.otherFailed == 0 {
 		return ""
 	}
@@ -1636,9 +1678,9 @@ func attachmentUploadNotice(attachments []Attachment) string {
 	if sc.sanitized > 0 {
 		prefix := fmt.Sprintf("%d image attachment(s) could not be delivered", sc.sanitized)
 		if sc.succeeded > 0 {
-			prefix = fmt.Sprintf("%d image attachment(s) succeeded, while %d image attachment(s) were rejected", sc.succeeded, sc.sanitized)
+			prefix = fmt.Sprintf("%d image attachment(s) succeeded, while %d earlier/other image attachment(s) were rejected", sc.succeeded, sc.sanitized)
 		}
-		return fmt.Sprintf("[GATEWAY ATTACHMENT NOTICE: %s because Microsoft M365 Copilot UploadFile blocked them with %s (upstream image content safety/sanitization filter). Blocked images are NOT visible to the model.\n- If the user's current request asks to view, analyze, describe, or explain the blocked image: DO NOT call exec/view_image/file-reading tools to read the file again, DO NOT fabricate or guess any visual details, and explicitly tell the user in their language that Microsoft M365 upstream safety filtering (HTTP 417 ImageSanitizationError) blocked this image so it cannot be viewed; suggest sending a different, cropped, or non-sensitive image.\n- If the user's current request has moved on to another task unrelated to the blocked image (or asks about another uploaded image that succeeded), handle the current request normally.]", prefix, reasonText)
+		return fmt.Sprintf("[GATEWAY ATTACHMENT NOTICE: %s because Microsoft M365 Copilot UploadFile blocked them with %s (upstream image content safety/sanitization filter). Blocked images are NOT visible to the model.\n- If the user's current request asks to view, analyze, describe, or explain a blocked image: DO NOT call exec/view_image/file-reading tools to read the file again, DO NOT fabricate or guess any visual details, and explicitly tell the user in their language that Microsoft M365 upstream safety filtering (HTTP 417 ImageSanitizationError) blocked that image so it cannot be viewed; suggest sending a different, cropped, or non-sensitive image.\n- If the user's current request has moved on to another task unrelated to the blocked image (or asks about another uploaded image that succeeded), handle the current request normally.]", prefix, reasonText)
 	}
 	return fmt.Sprintf("[GATEWAY ATTACHMENT NOTICE: %d image attachment(s) failed to upload to Microsoft M365 Copilot (%s) and could not be viewed by the model. If the user's current request asks about that image, DO NOT guess its contents or repeatedly invoke view_image/file-reading tools; inform the user that the upstream image upload failed.]", sc.otherFailed, reasonText)
 }
@@ -1674,9 +1716,13 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 		}
 	}
 	text := toolProtocolPrompt(reqText, req.Tools, req.ToolChoice, hasNativeToolPlugins)
+	currentFailed := currentTurnHasUploadFailure(req.Attachments)
 	activeAttachments := make([]Attachment, 0, len(req.Attachments))
 	for _, a := range req.Attachments {
 		if a.UploadError != "" {
+			continue
+		}
+		if currentFailed && !a.FromCurrentTurn {
 			continue
 		}
 		activeAttachments = append(activeAttachments, a)
@@ -1754,19 +1800,32 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 	}
 	// Restore the old gateway's multimodal injection path. The historical
 	// implementation merged imageUrl/imageBase64 directly into message rather
-	// than relying solely on the newer attachments array.
-	for _, a := range activeAttachments {
-		if a.Type != "image" || a.URL == "" {
-			continue
-		}
-		if strings.HasPrefix(a.URL, "data:") {
-			if comma := strings.IndexByte(a.URL, ','); comma >= 0 && comma+1 < len(a.URL) {
-				message["imageBase64"] = a.URL[comma+1:]
+	// than relying solely on the newer attachments array. Pick the latest
+	// current-turn image (falling back to the last active image) so a new
+	// turn's image takes precedence over earlier turns' history.
+	for _, preferCurrent := range []bool{true, false} {
+		injected := false
+		for i := len(activeAttachments) - 1; i >= 0; i-- {
+			a := activeAttachments[i]
+			if a.Type != "image" || a.URL == "" {
+				continue
 			}
-		} else {
-			message["imageUrl"] = a.URL
+			if preferCurrent && !a.FromCurrentTurn {
+				continue
+			}
+			if strings.HasPrefix(a.URL, "data:") {
+				if comma := strings.IndexByte(a.URL, ','); comma >= 0 && comma+1 < len(a.URL) {
+					message["imageBase64"] = a.URL[comma+1:]
+				}
+			} else {
+				message["imageUrl"] = a.URL
+			}
+			injected = true
+			break
 		}
-		break
+		if injected {
+			break
+		}
 	}
 	disableCI := shouldDisableCodeInterpreter(req)
 	optionsSets := []any{

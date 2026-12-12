@@ -249,7 +249,7 @@ func New() (*Server, error) {
 		pkce:               map[string]pendingPKCE{},
 		chat: func() *chathub.Client {
 			c := chathub.NewClient()
-			c.Trace = func(meta map[string]any) { fmt.Printf("[multimodal-trace] %s\\n", mustJSON(meta)) }
+			c.Trace = func(meta map[string]any) { fmt.Printf("[multimodal-trace] %s\n", mustJSON(meta)) }
 			return c
 		}(),
 		sessions:             openSessionStore(),
