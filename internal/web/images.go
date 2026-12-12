@@ -42,6 +42,15 @@ var errImageNoResource = errors.New("upstream returned no image resource")
 
 const imageGenerationUnsupportedMsg = "image generation is not supported (当前不支持生图功能)"
 
+const imageGenDisabledPromptRule = "IMAGE GENERATION RULE: Image generation is disabled and unsupported on this gateway (当前不支持生图功能). Do NOT invoke or wait on any image-generation tool. If the user directly asks to generate, draw, or create an image file (not writing code/HTML/SVG), immediately reply in plain text that image generation is not supported."
+
+func applyDisabledImageGenRule(prompt string) string {
+	if imageGenerationEnabled() || strings.Contains(prompt, "IMAGE GENERATION RULE:") {
+		return prompt
+	}
+	return prompt + "\n" + imageGenDisabledPromptRule
+}
+
 // imageGenerationEnabled is opt-in and disabled by default because standard
 // M365 Starter accounts lack upstream GraphicArt/Designer image entitlement.
 // When false, image endpoints fail fast without hitting upstream ChatHub.

@@ -314,6 +314,7 @@ type Request struct {
 	MCPServerURL           string
 	DisableWebSearch       bool
 	DisableCodeInterpreter bool
+	DisableImageGen        bool
 	Started                bool
 	ConversationSignature string
 	PreviousMessages      []ContextMessage
@@ -519,7 +520,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		}
 	}
 	requestID := uuid.NewString()
-	wsURL, err := BuildWSURLWithOptions(acc, req.SessionID, req.ConversationID, requestID, req.LicenseType, req.Scenario, req.DisableMemory)
+	wsURL, err := BuildWSURLWithFlags(acc, req.SessionID, req.ConversationID, requestID, req.LicenseType, req.Scenario, req.DisableMemory, req.DisableImageGen)
 	if err != nil {
 		return Result{}, err
 	}
@@ -554,7 +555,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 					warmReqID := uuid.NewString()
 					warmSID := uuid.NewString()
 					warmCID := uuid.NewString()
-					warmURL, _ := BuildWSURL(acc, warmSID, warmCID, warmReqID, req.LicenseType, req.Scenario)
+					warmURL, _ := BuildWSURLWithFlags(acc, warmSID, warmCID, warmReqID, req.LicenseType, req.Scenario, false, req.DisableImageGen)
 					c.Pool.Warm(warmCtx, acc, warmURL)
 				}()
 			}
@@ -623,7 +624,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 				warmReqID := uuid.NewString()
 				warmSID := uuid.NewString()
 				warmCID := uuid.NewString()
-				warmURL, _ := BuildWSURLWithOptions(acc, warmSID, warmCID, warmReqID, req.LicenseType, req.Scenario, req.DisableMemory)
+				warmURL, _ := BuildWSURLWithFlags(acc, warmSID, warmCID, warmReqID, req.LicenseType, req.Scenario, req.DisableMemory, req.DisableImageGen)
 				c.Pool.Warm(warmCtx, acc, warmURL)
 			}()
 		}
@@ -1280,10 +1281,36 @@ func finalizeText(streamedText, final string, skipped int, emit func(string) err
 }
 
 func BuildWSURL(acc Account, sessionID, conversationID, requestID, licenseType, scenario string) (string, error) {
-	return BuildWSURLWithOptions(acc, sessionID, conversationID, requestID, licenseType, scenario, false)
+	return BuildWSURLWithFlags(acc, sessionID, conversationID, requestID, licenseType, scenario, false, false)
 }
 
 func BuildWSURLWithOptions(acc Account, sessionID, conversationID, requestID, licenseType, scenario string, disableMemory bool) (string, error) {
+	return BuildWSURLWithFlags(acc, sessionID, conversationID, requestID, licenseType, scenario, disableMemory, false)
+}
+
+func buildVariants(disableImageGen bool) string {
+	if !disableImageGen {
+		return variants
+	}
+	parts := strings.Split(variants, ",")
+	kept := make([]string, 0, len(parts))
+	for _, p := range parts {
+		switch p {
+		case "feature.bizchatfluxv3",
+			"feature.enableGenerateGraphicArtOptionsSet",
+			"cdximagen",
+			"feature.EnableDesignerEditor",
+			"feature.EnableDesignEditorImageGrounding",
+			"feature.EnableImageGenInsufficientTokensThrottled",
+			"feature.EnableImageGenSystemCapacityThrottled":
+			continue
+		}
+		kept = append(kept, p)
+	}
+	return strings.Join(kept, ",")
+}
+
+func BuildWSURLWithFlags(acc Account, sessionID, conversationID, requestID, licenseType, scenario string, disableMemory, disableImageGen bool) (string, error) {
 	q := url.Values{}
 	q.Set("chatsessionid", requestID)
 	q.Set("clientrequestid", requestID)
@@ -1291,7 +1318,7 @@ func BuildWSURLWithOptions(acc Account, sessionID, conversationID, requestID, li
 	q.Set("X-SessionId", sessionID)
 	q.Set("ConversationId", conversationID)
 	q.Set("access_token", acc.AccessToken)
-	q.Set("variants", variants)
+	q.Set("variants", buildVariants(disableImageGen))
 	// source must keep quotes like the browser probe
 	q.Set("source", `"officeweb"`)
 	q.Set("product", "Office")
@@ -1583,11 +1610,14 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 		break
 	}
 	disableCI := shouldDisableCodeInterpreter(req)
+	disableIG := req.DisableImageGen
 	optionsSets := []any{
 		"search_result_progress_messages_with_search_queries",
 		"update_textdoc_response_after_streaming",
 		"deepleo_networking_timeout_10minutes_canmore",
-		"cwc_flux_image",
+	}
+	if !disableIG {
+		optionsSets = append(optionsSets, "cwc_flux_image")
 	}
 	if !disableCI {
 		optionsSets = append(optionsSets,
@@ -1612,14 +1642,24 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 	if req.FeatureFlags.MemoryV2 {
 		optionsSets = append(optionsSets, "update_memory_plugin", "add_custom_instructions")
 	}
+	if !disableIG {
+		optionsSets = append(optionsSets,
+			"cwc_flux_v3",
+			"flux_v3_progress_messages",
+		)
+	}
 	optionsSets = append(optionsSets,
-		"cwc_flux_v3",
-		"flux_v3_progress_messages",
 		"enable_batch_token_processing",
-		"enable_gg_gpt",
-		"flux_v3_references",
-		"flux_v3_references_entities",
-		"flux_v3_references_ci",
+	)
+	if !disableIG {
+		optionsSets = append(optionsSets,
+			"enable_gg_gpt",
+			"flux_v3_references",
+			"flux_v3_references_entities",
+			"flux_v3_references_ci",
+		)
+	}
+	optionsSets = append(optionsSets,
 		"add_filestore_filetype",
 	)
 	if !disableCI {
@@ -1628,14 +1668,17 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 			"cdxcwc_code_interpreter_hallucinated_url_filter",
 		)
 	}
-	optionsSets = append(optionsSets,
-		"flux_v3_image_gen_enable_dimensions",
-		"flux_v3_image_gen_enable_non_watermarked_storage",
-		"flux_v3_image_gen_enable_icon_dimensions",
-		"flux_v3_image_gen_enable_system_text_with_params",
-		"flux_v3_image_gen_enable_designer_dimensions_meta_prompting_in_system_prompts",
-		"flux_v3_image_gen_enable_story",
-		"rich_responses")
+	if !disableIG {
+		optionsSets = append(optionsSets,
+			"flux_v3_image_gen_enable_dimensions",
+			"flux_v3_image_gen_enable_non_watermarked_storage",
+			"flux_v3_image_gen_enable_icon_dimensions",
+			"flux_v3_image_gen_enable_system_text_with_params",
+			"flux_v3_image_gen_enable_designer_dimensions_meta_prompting_in_system_prompts",
+			"flux_v3_image_gen_enable_story",
+		)
+	}
+	optionsSets = append(optionsSets, "rich_responses")
 	if !disableCI && req.FeatureFlags.DeepWork {
 		optionsSets = append(optionsSets, "enable_deep_work")
 	}
@@ -1648,7 +1691,7 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 	if req.FeatureFlags.SystemPromptOverride {
 		optionsSets = append(optionsSets, "enable_system_prompt_override")
 	}
-	if req.FeatureFlags.DesignerImageGen4o {
+	if !disableIG && req.FeatureFlags.DesignerImageGen4o {
 		optionsSets = append(optionsSets, "enable_designer_image_gen_4o")
 	}
 	if !disableCI && req.FeatureFlags.CodeCanvas {
@@ -1657,6 +1700,24 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 	if req.FeatureFlags.SydneyReconnect {
 		optionsSets = append(optionsSets, "enable_sydney_reconnect")
 	}
+	allowedMessageTypes := []string{
+		"Chat", "Suggestion", "InternalSearchQuery", "Disengaged",
+		"InternalLoaderMessage", "Progress", "GeneratedCode",
+		"RenderCardRequest", "AdsQuery", "SemanticSerp",
+		"GenerateContentQuery",
+	}
+	if !disableIG {
+		allowedMessageTypes = append(allowedMessageTypes, "GenerateGraphicArt")
+	}
+	allowedMessageTypes = append(allowedMessageTypes,
+		"SearchQuery",
+		"ConfirmationCard", "AuthError", "DeveloperLogs",
+		"TriggerPlugin", "HintInvocation", "MemoryUpdate",
+		"EndOfRequest", "TriggerConfirmation", "ResumeInvokeAction",
+		"ResumeUserInputRequest", "TriggerUserInputRequest",
+		"EscapeHatch", "TriggerPluginAuth", "ResumePluginAuth",
+		"SideBySide", "ReferencesListComplete", "SwitchRespondingEndpoint",
+	)
 	chat := map[string]any{
 		"arguments": []any{
 			map[string]any{
@@ -1665,18 +1726,7 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 				"sessionId":           req.SessionID,
 				"optionsSets":         optionsSets,
 				"options":             map[string]any{},
-				"allowedMessageTypes": []string{
-					"Chat", "Suggestion", "InternalSearchQuery", "Disengaged",
-					"InternalLoaderMessage", "Progress", "GeneratedCode",
-					"RenderCardRequest", "AdsQuery", "SemanticSerp",
-					"GenerateContentQuery", "GenerateGraphicArt", "SearchQuery",
-					"ConfirmationCard", "AuthError", "DeveloperLogs",
-					"TriggerPlugin", "HintInvocation", "MemoryUpdate",
-					"EndOfRequest", "TriggerConfirmation", "ResumeInvokeAction",
-					"ResumeUserInputRequest", "TriggerUserInputRequest",
-					"EscapeHatch", "TriggerPluginAuth", "ResumePluginAuth",
-					"SideBySide", "ReferencesListComplete", "SwitchRespondingEndpoint",
-				},
+				"allowedMessageTypes": allowedMessageTypes,
 				"sliceIds":         []any{},
 				"threadLevelGptId": map[string]any{},
 				// HAR evidence (report 01 F12): all 12 captured sessions send

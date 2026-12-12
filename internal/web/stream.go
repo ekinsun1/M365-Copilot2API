@@ -65,8 +65,9 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	streamSettings := s.settings.get()
 	req := chathub.Request{
-		Text: text, Tone: body.Tone, ConversationID: body.ConversationID, SessionID: body.SessionID, Attachments: body.Attachments,
-		LicenseType: streamSettings.LicenseType, Scenario: streamSettings.Scenario,
+		Text: applyDisabledImageGenRule(text), Tone: body.Tone, ConversationID: body.ConversationID, SessionID: body.SessionID, Attachments: body.Attachments,
+		DisableImageGen: !imageGenerationEnabled(),
+		LicenseType:     streamSettings.LicenseType, Scenario: streamSettings.Scenario,
 		ConversationSignature: body.ConversationSignature, PreviousMessages: body.PreviousMessages, ConnectedFederatedIDs: body.ConnectedFederatedIDs,
 		FeatureFlags: s.featureFlags(),
 	}

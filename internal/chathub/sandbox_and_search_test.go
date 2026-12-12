@@ -202,3 +202,42 @@ func TestToolProtocolPromptNeutralAndActiveWithBingSearch(t *testing.T) {
 		t.Fatalf("prompt should explicitly forbid /mnt/data sandbox, got: %s", out)
 	}
 }
+
+func TestChatPayloadAndWSURLStripImageGenWhenDisabled(t *testing.T) {
+	arg := extractChatArg(t, chatPayload(Request{
+		Text:            "生成图片 大海的风景",
+		DisableImageGen: true,
+		FeatureFlags:    FeatureFlags{DesignerImageGen4o: true},
+	}, "req-img-off", true))
+	opts := strings.Join(toStringSlice(t, arg["optionsSets"]), ",")
+	for _, forbidden := range []string{
+		"cwc_flux_image",
+		"cwc_flux_v3",
+		"flux_v3_progress_messages",
+		"enable_gg_gpt",
+		"flux_v3_image_gen_enable_dimensions",
+		"enable_designer_image_gen_4o",
+	} {
+		if strings.Contains(opts, forbidden) {
+			t.Fatalf("DisableImageGen leaked optionSet %q", forbidden)
+		}
+	}
+	if !strings.Contains(opts, "cwcfluxgptv") {
+		t.Fatalf("DisableImageGen unexpectedly stripped vision input flag: %s", opts)
+	}
+	allowed := strings.Join(toStringSlice(t, arg["allowedMessageTypes"]), ",")
+	if strings.Contains(allowed, "GenerateGraphicArt") {
+		t.Fatalf("DisableImageGen leaked GenerateGraphicArt in allowedMessageTypes: %s", allowed)
+	}
+
+	wsURL, err := BuildWSURLWithFlags(Account{AccessToken: "tok", OID: "oid", TID: "tid"}, "sid", "cid", "rid", "Starter", "OfficeWebIncludedCopilot", false, true)
+	if err != nil {
+		t.Fatalf("BuildWSURLWithFlags error: %v", err)
+	}
+	for _, forbidden := range []string{"cdximagen", "bizchatfluxv3", "enableGenerateGraphicArtOptionsSet"} {
+		if strings.Contains(wsURL, forbidden) {
+			t.Fatalf("BuildWSURLWithFlags leaked %q in %s", forbidden, wsURL)
+		}
+	}
+}
+

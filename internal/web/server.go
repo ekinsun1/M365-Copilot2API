@@ -124,12 +124,13 @@ func (s *Server) confirmRateLimitNotice(ctx context.Context, acc auth.AccountTok
 		OID:         acc.OID,
 		TID:         acc.TID,
 	}, chathub.Request{
-		Text:         rateLimitProbePrompt,
-		Tone:         "magic",
-		Started:      true,
-		LicenseType:  probeSettings.LicenseType,
-		Scenario:     probeSettings.Scenario,
-		FeatureFlags: s.featureFlags(),
+		Text:            rateLimitProbePrompt,
+		Tone:            "magic",
+		Started:         true,
+		DisableImageGen: !imageGenerationEnabled(),
+		LicenseType:     probeSettings.LicenseType,
+		Scenario:        probeSettings.Scenario,
+		FeatureFlags:    s.featureFlags(),
 	})
 	if probeErr == nil {
 		return false, nil
@@ -315,7 +316,7 @@ func (s *Server) PreheatPool() {
 				reqID := uuid.NewString()
 				sid := uuid.NewString()
 				cid := uuid.NewString()
-				wsURL, err := chathub.BuildWSURL(chathub.Account{AccessToken: a.AccessToken, OID: a.OID, TID: a.TID}, sid, cid, reqID, cfg.LicenseType, cfg.Scenario)
+				wsURL, err := chathub.BuildWSURLWithFlags(chathub.Account{AccessToken: a.AccessToken, OID: a.OID, TID: a.TID}, sid, cid, reqID, cfg.LicenseType, cfg.Scenario, false, !imageGenerationEnabled())
 				if err != nil {
 					return
 				}
@@ -412,7 +413,7 @@ func (s *Server) keepPoolWarm() {
 			go func(a auth.AccountToken, cl *chathub.Client) {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
-				wsURL, err := chathub.BuildWSURL(chathub.Account{AccessToken: a.AccessToken, OID: a.OID, TID: a.TID}, uuid.NewString(), uuid.NewString(), uuid.NewString(), cfg.LicenseType, cfg.Scenario)
+				wsURL, err := chathub.BuildWSURLWithFlags(chathub.Account{AccessToken: a.AccessToken, OID: a.OID, TID: a.TID}, uuid.NewString(), uuid.NewString(), uuid.NewString(), cfg.LicenseType, cfg.Scenario, false, !imageGenerationEnabled())
 				if err != nil {
 					return
 				}
@@ -1707,11 +1708,12 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 		OID:         acc.OID,
 		TID:         acc.TID,
 	}, chathub.Request{
-		Text:                  text,
+		Text:                  applyDisabledImageGenRule(text),
 		Tone:                  body.Tone,
 		ConversationID:        body.ConversationID,
 		SessionID:             body.SessionID,
 		Attachments:           body.Attachments,
+		DisableImageGen:       !imageGenerationEnabled(),
 		LicenseType:           chatSettings.LicenseType,
 		Scenario:              chatSettings.Scenario,
 		ConversationSignature: body.ConversationSignature,
@@ -1737,9 +1739,10 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 				attempted = append(attempted, next.ID)
 				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 				res2, err2 := s.chatWithAccount(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, chathub.Request{
-					Text:                  text,
+					Text:                  applyDisabledImageGenRule(text),
 					Tone:                  body.Tone,
 					Attachments:           body.Attachments,
+					DisableImageGen:       !imageGenerationEnabled(),
 					LicenseType:           chatSettings.LicenseType,
 					Scenario:              chatSettings.Scenario,
 					ConversationSignature: body.ConversationSignature,
@@ -1793,11 +1796,12 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 				defer cancel2()
 				res2, err2 := s.chatWithAccount(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, chathub.Request{
-					Text:                  text,
+					Text:                  applyDisabledImageGenRule(text),
 					Tone:                  body.Tone,
 					ConversationID:        body.ConversationID,
 					SessionID:             body.SessionID,
 					Attachments:           body.Attachments,
+					DisableImageGen:       !imageGenerationEnabled(),
 					LicenseType:           chatSettings.LicenseType,
 					Scenario:              chatSettings.Scenario,
 					ConversationSignature: body.ConversationSignature,
@@ -2175,6 +2179,7 @@ func buildRouterRequest(text, tone string, body oaiReq, cfg runtimeSettings, loc
 		Scenario:               cfg.Scenario,
 		DisableWebSearch:       true,
 		DisableCodeInterpreter: true,
+		DisableImageGen:        !imageGenerationEnabled(),
 		DisableMemory:          true,
 		Locale:                 locale.Locale,
 		Market:                 locale.Market,
@@ -2281,6 +2286,7 @@ func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedg
 		SessionID:              body.SessionID,
 		Attachments:            body.Attachments,
 		DisableCodeInterpreter: cfg.DisableCodeInterpreter || len(body.Tools) > 0,
+		DisableImageGen:        !imageGenerationEnabled(),
 		LicenseType:            cfg.LicenseType,
 		Scenario:               cfg.Scenario,
 		FeatureFlags:           flags,
@@ -2625,7 +2631,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			reqPrompt = "[Account instructions]\n" + sp + "\n\n" + reqPrompt
 		}
 		cfg := s.settings.get()
-		req := buildAnswerRequest(reqPrompt, tone, reqBody, ledger, planningMode, mcpServerURL, cfg, s.featureFlags(), localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
+		req := buildAnswerRequest(applyDisabledImageGenRule(reqPrompt), tone, reqBody, ledger, planningMode, mcpServerURL, cfg, s.featureFlags(), localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
 		req.DisableWebSearch = target.WebSearchDisabled && !body.ForceWebSearch
 		req.FirstTokenTimeout = time.Duration(cfg.FirstTokenTimeoutSeconds) * time.Second
 		return req
@@ -2811,7 +2817,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 	defer cancel()
 	if body.Stream {
-		answerReq := buildAnswerRequest(answerPrompt, tone, body, ledger, planningMode, mcpServerURL, s.settings.get(), s.featureFlags(), localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
+		answerReq := buildAnswerRequest(applyDisabledImageGenRule(answerPrompt), tone, body, ledger, planningMode, mcpServerURL, s.settings.get(), s.featureFlags(), localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
 		answerReq.DisableWebSearch = disableWebSearch
 		answerReq.FirstTokenTimeout = time.Duration(s.settings.get().FirstTokenTimeoutSeconds) * time.Second
 		answerPrompt = answerReq.Text
@@ -3170,7 +3176,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		s.storeConvCache(acc.ID, convCacheModel, res, tone, body.Messages, convReused)
 		return
 	}
-	answerReq := buildAnswerRequest(answerPrompt, tone, body, ledger, planningMode, mcpServerURL, s.settings.get(), s.featureFlags(), localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
+	answerReq := buildAnswerRequest(applyDisabledImageGenRule(answerPrompt), tone, body, ledger, planningMode, mcpServerURL, s.settings.get(), s.featureFlags(), localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
 	answerReq.DisableWebSearch = disableWebSearch
 	answerReq.FirstTokenTimeout = time.Duration(s.settings.get().FirstTokenTimeoutSeconds) * time.Second
 	answerPrompt = answerReq.Text
@@ -3540,7 +3546,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 	if len(toolMaps) > 0 && isToolRefusal(res.Text) {
 		log.Printf("[tool-eject] model refused tools, retrying with correction")
 		correction := "Your previous response incorrectly denied that caller tools are available. They are real, active, and callable on the caller's Windows machine. Call the appropriate tool now. Do not explain tool availability.\n\nUser request:\n" + prompt
-		res2, err2 := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: correction, Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario})
+		res2, err2 := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: applyDisabledImageGenRule(correction), Tone: tone, Attachments: body.Attachments, DisableImageGen: !imageGenerationEnabled(), LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario})
 		if err2 == nil && !isToolRefusal(res2.Text) {
 			res = res2
 		}
@@ -3548,7 +3554,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 	if len(toolMaps) > 0 && isSandboxHallucination(res.Text) {
 		log.Printf("[sandbox-eject] model used code interpreter/sandbox, retrying with explicit tool instruction")
 		correction := "CRITICAL: You must NOT use any built-in code interpreter, Python sandbox, or cloud execution environment. The caller has provided a bash tool that runs Windows PowerShell 5.1 on their local machine — use it to execute any commands or code. Do NOT say you cannot run code. Do NOT say you only have a Linux container. Do NOT say you have no Windows execution channel. You DO have a bash tool that runs on Windows. Call the bash tool NOW with the appropriate PowerShell command.\n\nUser request:\n" + prompt
-		res2, err2 := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: correction, Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario})
+		res2, err2 := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: applyDisabledImageGenRule(correction), Tone: tone, Attachments: body.Attachments, DisableImageGen: !imageGenerationEnabled(), LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario})
 		if err2 == nil && !isSandboxHallucination(res2.Text) {
 			res = res2
 		}
@@ -3586,11 +3592,11 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 	// legitimate "no tool" decision and never triggers a second model call.
 	if (invalidDetectedTool || (planningMode == "native" && fmt.Sprint(body.ToolChoice) == "required")) && len(toolMaps) > 0 && fmt.Sprint(body.ToolChoice) != "none" {
 		routePrompt := modelToolRouterPrompt(prompt+"\n"+ledger.RouterContext(), toolMaps, body.ToolChoice)
-		routeRes, routeErr := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: routePrompt, Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario})
+		routeRes, routeErr := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: routePrompt, Tone: tone, Attachments: body.Attachments, DisableImageGen: !imageGenerationEnabled(), LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario})
 		if routeErr == nil {
 			calls, parsed := parseModelToolDecision(routeRes.Text, toolMaps, body.ToolChoice)
 			if !parsed {
-				repairRes, repairErr := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: `Repair this tool routing output into JSON only with shape {"calls":[{"name":"function_name","arguments":{}}]}. Use {"calls":[]} if no tool is needed. OUTPUT:\n` + compactToolResult(routeRes.Text, 6000), Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario})
+				repairRes, repairErr := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: `Repair this tool routing output into JSON only with shape {"calls":[{"name":"function_name","arguments":{}}]}. Use {"calls":[]} if no tool is needed. OUTPUT:\n` + compactToolResult(routeRes.Text, 6000), Tone: tone, Attachments: body.Attachments, DisableImageGen: !imageGenerationEnabled(), LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario})
 				if repairErr == nil {
 					calls, parsed = parseModelToolDecision(repairRes.Text, toolMaps, body.ToolChoice)
 				}

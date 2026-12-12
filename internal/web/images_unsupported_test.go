@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"m365-copilot2api/internal/chathub"
 )
 
 func TestImageEndpointsReturnUnsupportedByDefault(t *testing.T) {
@@ -143,4 +145,24 @@ func TestImageGenerationOptInValidatesModelAndKeepsCatalogFocused(t *testing.T) 
 		t.Fatalf("unexpected catalog: %#v", catalog)
 	}
 }
+
+func TestChatRequestsDisableImageGenByDefault(t *testing.T) {
+	cfg := runtimeSettings{LicenseType: "Starter", Scenario: "OfficeWebIncludedCopilot", FirstTokenTimeoutSeconds: 40}
+	routerReq := buildRouterRequest("route", "magic", oaiReq{}, cfg, chathubLocale{Locale: "zh-cn"})
+	if !routerReq.DisableImageGen {
+		t.Fatal("expected DisableImageGen=true on router request when image generation is disabled")
+	}
+	answerReq := buildAnswerRequest("[user]\nhi", "magic", oaiReq{}, agentLedger{}, "router", "", cfg, chathub.FeatureFlags{}, chathubLocale{}, false)
+	if !answerReq.DisableImageGen {
+		t.Fatal("expected DisableImageGen=true on answer request when image generation is disabled")
+	}
+	rulePrompt := applyDisabledImageGenRule("[user]\n生成图片 大海的风景")
+	if !strings.Contains(rulePrompt, "IMAGE GENERATION RULE:") {
+		t.Fatalf("expected IMAGE GENERATION RULE in prompt: %s", rulePrompt)
+	}
+	if applyDisabledImageGenRule(rulePrompt) != rulePrompt {
+		t.Fatal("applyDisabledImageGenRule duplicated rule")
+	}
+}
+
 
